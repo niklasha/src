@@ -2,6 +2,10 @@
  * Exercise transmit reply ownership with bounded in-memory queues.  The
  * reply builder and I/O stubs account for each allocation, transfer and
  * release without starting device threads or opening a tap device.
+ *
+ * A malformed descriptor chain at the head of the queue must reset the
+ * queue before anything is forwarded, answered or marked used, and before
+ * any of its descriptors is followed into guest memory.
  */
 
 #include <sys/types.h>
@@ -13,6 +17,7 @@
 #include "vionet.c"
 
 #define NPACKETS	3
+#define QSIZE		4
 #define REPLYLEN	64
 #define TAPFD	100
 #define INJECTFD	101
@@ -28,7 +33,7 @@ static struct {
 	unsigned int freed;
 } replies[NPACKETS];
 
-static unsigned int nreplies, injections, forwarded;
+static unsigned int nreplies, injections, forwarded, translations;
 static int injection_error, short_write;
 
 void __real_free(void *);
@@ -38,6 +43,7 @@ hvaddr_mem(paddr_t addr, size_t len)
 {
 	uintptr_t start = (uintptr_t)packets;
 
+	translations++;
 	if (addr < start || addr - start > sizeof(packets) ||
 	    len > sizeof(packets) - (addr - start))
 		return (NULL);
@@ -138,25 +144,25 @@ int
 main(int argc, char **argv)
 {
 	struct virtio_dev dev;
-	struct vring_desc desc[4];
+	struct vring_desc desc[2 * QSIZE];
 	struct vring_avail *avail;
 	struct vring_used *used;
 	unsigned int i, expected_replies = 2, expected_used = NPACKETS;
 	unsigned int expected_forwarded = 0;
-	int expected_ret = 1;
+	int expected_ret = 1, malformed = 0;
 
 	assert(argc == 2);
 	memset(&dev, 0, sizeof(dev));
 	memset(desc, 0, sizeof(desc));
-	avail = calloc(1, sizeof(*avail) + 4 * sizeof(avail->ring[0]));
-	used = calloc(1, sizeof(*used) + 4 * sizeof(used->ring[0]));
+	avail = calloc(1, sizeof(*avail) + QSIZE * sizeof(avail->ring[0]));
+	used = calloc(1, sizeof(*used) + QSIZE * sizeof(used->ring[0]));
 	assert(avail != NULL && used != NULL);
 	dev.status = VIRTIO_CONFIG_DEVICE_STATUS_DRIVER_OK;
 	dev.vionet.local = 1;
 	dev.vionet.data_fd = TAPFD;
 	dev.vq[TXQ].vq_enabled = 1;
-	dev.vq[TXQ].mask = 3;
-	dev.vq[TXQ].qs = 4;
+	dev.vq[TXQ].mask = QSIZE - 1;
+	dev.vq[TXQ].qs = QSIZE;
 	dev.vq[TXQ].q_hva = desc;
 	dev.vq[TXQ].q_avail_hva = avail;
 	dev.vq[TXQ].q_used_hva = used;
@@ -167,6 +173,12 @@ main(int argc, char **argv)
 		avail->ring[i] = i;
 	}
 	avail->idx = NPACKETS;
+	/*
+	 * The table is larger than the queue.  What lies behind the queue
+	 * looks like a packet, so a walk that strays there is noticed.
+	 */
+	for (i = QSIZE; i < nitems(desc); i++)
+		desc[i] = desc[0];
 	packets[0].data[0] = packets[1].data[0] = 1;
 	/* The final packet takes the ordinary short-packet drop path. */
 	desc[2].len--;
@@ -191,10 +203,36 @@ main(int argc, char **argv)
 		desc[1].flags = VRING_DESC_F_WRITE;
 		expected_replies = expected_used = 1;
 		expected_ret = -1;
+	} else if (strcmp(argv[1], "badhead") == 0) {
+		/* The head index is not below the queue size. */
+		avail->ring[0] = dev.vq[TXQ].qs;
+		malformed = 1;
+	} else if (strcmp(argv[1], "badnext") == 0) {
+		/* A next index is not below the queue size. */
+		avail->ring[0] = 1;
+		desc[1].flags = VRING_DESC_F_NEXT;
+		desc[1].next = dev.vq[TXQ].qs;
+		malformed = 1;
+	} else if (strcmp(argv[1], "loop") == 0) {
+		/* The chain never ends. */
+		desc[0].flags = desc[1].flags = VRING_DESC_F_NEXT;
+		desc[0].next = 1;
+		desc[1].next = 0;
+		malformed = 1;
+	} else if (strcmp(argv[1], "indirect") == 0) {
+		/* Indirect descriptors are not offered by the device. */
+		desc[0].flags = VRING_DESC_F_INDIRECT;
+		malformed = 1;
 	} else
 		abort();
+	if (malformed) {
+		expected_replies = expected_used = 0;
+		expected_ret = -1;
+	}
 
 	assert(vionet_tx(&dev) == expected_ret);
+	if (malformed)
+		assert(translations == 0);
 	assert(nreplies == expected_replies);
 	assert(injections == expected_replies);
 	assert(forwarded == expected_forwarded);
