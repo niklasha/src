@@ -1,7 +1,8 @@
 VMD=	${.CURDIR}/../../../../usr.sbin/vmd
+.PATH:	${VMD}
 
 PROG=	reply
-SRCS=	reply.c
+SRCS=	reply.c virtio.c
 NOMAN=	yes
 CFLAGS+= -Wall -I${VMD} -ffunction-sections -fdata-sections
 LDFLAGS+= -Wl,--gc-sections
@@ -9,7 +10,8 @@ LDFLAGS+= -Wl,--wrap=write,--wrap=writev,--wrap=free
 
 reply.o: ${VMD}/vionet.c
 
-.for case in consecutive small lockedmac eagain error short reset
+.for case in consecutive small lockedmac eagain error short reset \
+    badhead badnext loop indirect
 REGRESS_TARGETS+= run-${case}
 run-${case}: ${PROG}
 	./${PROG} ${case}
