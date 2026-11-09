@@ -3,9 +3,9 @@
 /*
  * Drive the virtio block device of vmd(8) through vioblk_notifyq() with
  * a hand-built virtqueue, backed by the real raw or qcow2 code on a
- * small temporary image.  Each case queues one or two requests near the
- * end of the disk and checks the status the guest gets, the used ring,
- * and the size and contents of the image afterwards.
+ * small temporary image.  Each case queues one or two requests, most of
+ * them at the end of the disk, and checks the status the guest gets, the
+ * used ring, and the size and contents of the image afterwards.
  *
  * Not every case depends on the capacity check in vioblk_io().  The qcow2
  * code refuses a request that ends past the disk by itself, so qcow2 span,
@@ -89,6 +89,10 @@ static const struct test {
 	/* Read two sectors from the last one. */
 	{ "readend", 1, {
 	    { VIRTIO_BLK_T_IN, LAST, 1, { 2 * SECTOR },
+	    VIRTIO_BLK_S_IOERR } }, 0 },
+	/* Write a sector and a bit, well inside the disk. */
+	{ "unaligned", 1, {
+	    { VIRTIO_BLK_T_OUT, 0, 1, { SECTOR + 100 },
 	    VIRTIO_BLK_S_IOERR } }, 0 },
 };
 
