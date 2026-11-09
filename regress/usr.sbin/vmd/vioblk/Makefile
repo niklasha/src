@@ -12,7 +12,8 @@ LDFLAGS+= -Wl,--gc-sections
 blkio.o: ${VMD}/vioblk.c
 
 .for disk in raw qcow2
-.  for case in lastsector span span-split beyond past overflow readend
+.  for case in lastsector span span-split beyond past overflow readend \
+    unaligned
 REGRESS_TARGETS+= run-${disk}-${case}
 run-${disk}-${case}: ${PROG}
 	./${PROG} ${disk} ${case}
