@@ -24,6 +24,8 @@
  * vmd_dispatch_vmm(), as the vmm process sends it.  No VM, privileged
  * descriptor or running daemon is needed: the pty comes from /dev/ptm like
  * any terminal's, and releasing it warns that its owner cannot be reset.
+ * The case badvm puts a VM that fails to register in front of the one that
+ * boots the image and only checks that the second one is registered with it.
  */
 
 #include <sys/types.h>
@@ -59,10 +61,12 @@ int	vmd_dispatch_vmm(int, struct privsep_proc *, struct imsg *);
 int	__real_config_setvm(struct privsep *, struct vmd_vm *, uint32_t,
 	    uid_t);
 
-static const char *cases[] = { "start", "reboot", "reload", "newlaunch" };
+static const char *cases[] = {
+	"start", "reboot", "reload", "newlaunch", "badvm"
+};
 
 static char dir[] = "/tmp/vmd-setvm.XXXXXXXX";
-static char conf[PATH_MAX], image[PATH_MAX];
+static char conf[PATH_MAX], image[PATH_MAX], path[PATH_MAX];
 static struct stat image_st;
 static unsigned int setvm_calls, starts, ends;
 static int setvm_ret = -1;
@@ -364,8 +368,13 @@ main(int argc, char *argv[])
 	    write(fd, "image", 5) != 5 || fstat(fd, &image_st) == -1 ||
 	    close(fd) == -1)
 		err(1, "%s", image);
+	if (realpath(image, path) == NULL)
+		err(1, "%s", image);
 	if ((fp = fopen(conf, "wx")) == NULL)
 		err(1, "%s", conf);
+	/* vm_register() refuses a name that starts with '-'. */
+	if (strcmp(tc, "badvm") == 0)
+		fprintf(fp, "vm \"-%s\" {\n\tboot \"%s\"\n}\n", VMNAME, image);
 	fprintf(fp, "vm \"%s\" {\n\tboot \"%s\"\n\towner %u\n}\n", VMNAME,
 	    image, (unsigned int)getuid());
 	if (fclose(fp) == EOF)
@@ -375,6 +384,18 @@ main(int argc, char *argv[])
 	snapshot();
 	if (strcmp(tc, "newlaunch") == 0)
 		env->vmd_launchid = UINT64_MAX;	/* launch ids are used up */
+
+	if (strcmp(tc, "badvm") == 0) {
+		/* The parser must not keep the image of the refused VM. */
+		if (vmd_reload(0, conf) != -1)
+			fail("a vm.conf with an invalid vm loads");
+		if ((vm = vm_getbyname(VMNAME)) == NULL)
+			fail("vm %s is not registered", VMNAME);
+		else if (vm->vm_kernel_path == NULL ||
+		    strcmp(vm->vm_kernel_path, path) != 0)
+			fail("vm %s does not boot %s", VMNAME, path);
+		goto done;
+	}
 
 	/* "vmctl load": register the VM and start it. */
 	if (vmd_reload(0, conf) == -1)
