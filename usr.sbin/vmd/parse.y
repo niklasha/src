@@ -391,6 +391,8 @@ vm		: VM string vm_instance		{
 				} else if (ret == -1) {
 					yyerror("vm \"%s\" failed: %s",
 					    vmc.vmc_name, strerror(errno));
+					free(kernel);
+					kernel = NULL;
 					YYERROR;
 				} else {
 					if (vmc_disable)
@@ -404,10 +406,13 @@ vm		: VM string vm_instance		{
 					    vmc_disable ?
 					    "disabled" : "enabled");
 				}
+				free(vm->vm_kernel_path);
 				vm->vm_kernel_path = kernel;
+				kernel = NULL;
 				vm->vm_kernel = -1;
 				vm->vm_from_config = 1;
 			}
+			free(kernel);
 			kernel = NULL;
 		}
 		;

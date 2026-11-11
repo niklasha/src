@@ -15,7 +15,7 @@ NOMAN= yes
 vmd.o: ${VMD}/vmd.c
 	${CC} ${CFLAGS} -Dmain=vmd_main -c ${VMD}/vmd.c -o ${.TARGET}
 
-.for case in start reboot reload newlaunch
+.for case in start reboot reload newlaunch badvm
 REGRESS_TARGETS+= run-${case}
 run-${case}: ${PROG}
 	./${PROG} ${case}

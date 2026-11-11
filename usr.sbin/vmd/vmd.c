@@ -1866,8 +1866,7 @@ vm_remove(struct vmd_vm *vm, const char *caller)
 	TAILQ_REMOVE(env->vmd_vms, vm, vm_entry);
 
 	vm_stop(vm, 0, caller);
-	if (vm->vm_kernel_path != NULL && !vm->vm_from_config)
-		free(vm->vm_kernel_path);
+	free(vm->vm_kernel_path);
 	free(vm);
 }
 
