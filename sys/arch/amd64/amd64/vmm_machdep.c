@@ -3759,7 +3759,10 @@ vmm_translate_gva(struct vcpu *vcpu, uint64_t va, uint64_t *pa, int mode)
 		pte = pte | PG_U;
 		if (mode == PROT_WRITE)
 			pte = pte | PG_M;
-		*hva = pte;
+		if (pte_size == sizeof(uint64_t))
+			*hva = pte;
+		else
+			*(uint32_t *)hva = (uint32_t)pte;
 
 		/* XXX: EINVAL if in 32bit and PG_PS is 1 but CR4.PSE is 0 */
 		if (pte & PG_PS)
