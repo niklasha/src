@@ -5524,12 +5524,19 @@ svm_handle_inout(struct vcpu *vcpu)
 	vcpu->vc_exit.vei.vei_rep = (exit_qual & 0x8) >> 3;
 
 	/* Bits 4:6 - size of exit */
-	if (exit_qual & 0x10)
+	switch (exit_qual & 0x70) {
+	case 0x10:
 		vcpu->vc_exit.vei.vei_size = 1;
-	else if (exit_qual & 0x20)
+		break;
+	case 0x20:
 		vcpu->vc_exit.vei.vei_size = 2;
-	else if (exit_qual & 0x40)
+		break;
+	case 0x40:
 		vcpu->vc_exit.vei.vei_size = 4;
+		break;
+	default:
+		return (VMM_ACTION_TERMINATE);
+	}
 
 	/* Bit 16:31 - port */
 	vcpu->vc_exit.vei.vei_port = (exit_qual & 0xFFFF0000) >> 16;
@@ -5572,7 +5579,15 @@ vmx_handle_inout(struct vcpu *vcpu)
 	}
 
 	/* Bits 0:2 - size of exit */
-	vcpu->vc_exit.vei.vei_size = (exit_qual & 0x7) + 1;
+	switch (exit_qual & 0x7) {
+	case 0:
+	case 1:
+	case 3:
+		vcpu->vc_exit.vei.vei_size = (exit_qual & 0x7) + 1;
+		break;
+	default:
+		return (VMM_ACTION_TERMINATE);
+	}
 	/* Bit 3 - direction */
 	if ((exit_qual & 0x8) >> 3)
 		vcpu->vc_exit.vei.vei_dir = VEI_DIR_IN;
