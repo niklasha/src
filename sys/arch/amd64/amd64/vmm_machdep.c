@@ -3503,6 +3503,13 @@ vm_run(struct vm *vm, struct vm_run_params *vrp)
 
 	rw_enter_write(&vcpu->vc_lock);
 
+	/* A yield must not discard an exception queued by an exit handler. */
+	if (vcpu->vc_inject.vie_type == VCPU_INJECT_EX &&
+	    vrp->vrp_inject.vie_type != VCPU_INJECT_NONE) {
+		ret = EBUSY;
+		goto out_unlock;
+	}
+
 	/*
 	 * We may be returning from userland helping us from the last
 	 * exit. Copy in the exit data from vmd. The exit data will be
@@ -3524,9 +3531,11 @@ vm_run(struct vm *vm, struct vm_run_params *vrp)
 		goto out_unlock;
 	}
 
-	vcpu->vc_inject.vie_type = vrp->vrp_inject.vie_type;
-	vcpu->vc_inject.vie_vector = vrp->vrp_inject.vie_vector;
-	vcpu->vc_inject.vie_errorcode = vrp->vrp_inject.vie_errorcode;
+	if (vcpu->vc_inject.vie_type != VCPU_INJECT_EX) {
+		vcpu->vc_inject.vie_type = vrp->vrp_inject.vie_type;
+		vcpu->vc_inject.vie_vector = vrp->vrp_inject.vie_vector;
+		vcpu->vc_inject.vie_errorcode = vrp->vrp_inject.vie_errorcode;
+	}
 
 	WRITE_ONCE(vcpu->vc_curcpu, curcpu());
 	/* Run the VCPU specified in vrp */
@@ -3541,7 +3550,9 @@ vm_run(struct vm *vm, struct vm_run_params *vrp)
 		/* vcpu requires useland assist or is yielding */
 		vrp->vrp_exit_reason = (vcpu_rv == 0) ? VM_EXIT_NONE
 		    : vcpu->vc_gueststate.vg_exit_reason;
-		vrp->vrp_irqready = vcpu->vc_irqready;
+		/* Deliver a queued exception before accepting another event. */
+		vrp->vrp_irqready = vcpu->vc_irqready &&
+		    vcpu->vc_inject.vie_type != VCPU_INJECT_EX;
 		atomic_store_int(&vcpu->vc_state, VCPU_STATE_STOPPED);
 		ret = copyout(&vcpu->vc_exit, vrp->vrp_exit,
 		    sizeof(struct vm_exit));
@@ -4274,6 +4285,10 @@ vcpu_run_vmx(struct vcpu *vcpu, struct vm_run_params *vrp)
 
 		switch (action) {
 		case VMM_ACTION_INJECT:
+			if (vcpu_must_yield(vcpu)) {
+				ret = 0;
+				goto out;
+			}
 			continue;
 		case VMM_ACTION_ADVANCE:
 		case VMM_ACTION_RETRY:
@@ -7404,6 +7419,10 @@ vcpu_run_svm(struct vcpu *vcpu, struct vm_run_params *vrp)
 
 		switch (action) {
 		case VMM_ACTION_INJECT:
+			if (vcpu_must_yield(vcpu)) {
+				ret = 0;
+				goto out;
+			}
 			continue;
 		case VMM_ACTION_ADVANCE:
 		case VMM_ACTION_RETRY:
