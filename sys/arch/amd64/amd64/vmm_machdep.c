@@ -1570,7 +1570,8 @@ vcpu_writeregs_svm(struct vcpu *vcpu, uint64_t regmask,
 	}
 
 	if (regmask & VM_RWREGS_MSRS) {
-		vmcb->v_efer |= msrs[VCPU_REGS_EFER];
+		/* Replace guest state; only the required SVME bit is preserved. */
+		vmcb->v_efer = msrs[VCPU_REGS_EFER] | EFER_SVME;
 		vmcb->v_star = msrs[VCPU_REGS_STAR];
 		vmcb->v_lstar = msrs[VCPU_REGS_LSTAR];
 		vmcb->v_cstar = msrs[VCPU_REGS_CSTAR];
