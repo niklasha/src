@@ -5193,13 +5193,13 @@ vmx_get_guest_faulttype(void)
 
 	prot = 0;
 	if (exit_qual & IA32_VMX_EPT_FAULT_READ)
-		prot = PROT_READ;
-	else if (exit_qual & IA32_VMX_EPT_FAULT_WRITE)
-		prot = PROT_WRITE;
-	else if (exit_qual & IA32_VMX_EPT_FAULT_EXEC)
-		prot = PROT_EXEC;
+		prot |= PROT_READ;
+	if (exit_qual & IA32_VMX_EPT_FAULT_WRITE)
+		prot |= PROT_WRITE;
+	if (exit_qual & IA32_VMX_EPT_FAULT_EXEC)
+		prot |= PROT_EXEC;
 
-	if ((was_prot & prot) == 0)
+	if ((was_prot & prot) != prot)
 		return VM_FAULT_PROTECT;
 
 	return (-1);
