@@ -202,6 +202,7 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 	unsigned int		 unit;
 	struct timeval		 tv, rate, since_last;
 	struct vmop_addr_req	 var;
+	struct vmop_start	 vms;
 	size_t			 bytes = 0;
 
 	if (vm->vm_state & VM_STATE_RUNNING) {
@@ -491,28 +492,37 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 		ret = errno;
 		goto fail;
 	}
+	if (vm_newlaunch(vm) == -1) {
+		ret = errno;
+		goto fail;
+	}
+	memset(&vms, 0, sizeof(vms));
+	vms.vms_launchid = vmc->vmc_launchid;
 	/* XXX check proc_compose_imsg return values */
 	proc_compose_imsg(ps, PROC_VMM, IMSG_VMDOP_START_VM_REQUEST,
 	    vm->vm_vmid, kernfd, vmc, sizeof(*vmc));
 
 	if (strlen(vmc->vmc_cdrom))
 		proc_compose_imsg(ps, PROC_VMM, IMSG_VMDOP_START_VM_CDROM,
-		    vm->vm_vmid, cdromfd, NULL, 0);
+		    vm->vm_vmid, cdromfd, &vms, sizeof(vms));
 
 	for (i = 0; i < vmc->vmc_ndisks; i++) {
+		vms.vms_index = i;
 		for (j = 0; j < VM_MAX_BASE_PER_DISK; j++) {
 			if (diskfds[i][j] == -1)
 				break;
 			proc_compose_imsg(ps, PROC_VMM,
 			    IMSG_VMDOP_START_VM_DISK, vm->vm_vmid,
-			    diskfds[i][j], &i, sizeof(i));
+			    diskfds[i][j], &vms, sizeof(vms));
 		}
 	}
 	for (i = 0; i < vmc->vmc_nnics; i++) {
+		vms.vms_index = i;
 		proc_compose_imsg(ps, PROC_VMM, IMSG_VMDOP_START_VM_IF,
-		    vm->vm_vmid, tapfds[i], &i, sizeof(i));
+		    vm->vm_vmid, tapfds[i], &vms, sizeof(vms));
 
 		memset(&var, 0, sizeof(var));
+		var.var_launchid = vmc->vmc_launchid;
 		var.var_vmid = vm->vm_vmid;
 		var.var_nic_idx = i;
 		proc_compose_imsg(ps, PROC_PRIV, IMSG_VMDOP_PRIV_GET_ADDR,
@@ -520,7 +530,7 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 	}
 
 	proc_compose_imsg(ps, PROC_VMM, IMSG_VMDOP_START_VM_END,
-	    vm->vm_vmid, fd, NULL, 0);
+	    vm->vm_vmid, fd, &vms, sizeof(vms));
 
 	free(tapfds);
 
@@ -563,24 +573,23 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 }
 
 int
-config_getvm(struct privsep *ps, struct imsg *imsg)
+config_getvm(struct privsep *ps, struct imsg *imsg,
+    struct vmop_create_params *vmc)
 {
-	struct vmop_create_params	 vmc;
 	struct vmd_vm			*vm = NULL;
 	uint32_t			 peer_id;
 	int				 fd;
 
-	vmop_create_params_read(imsg, &vmc);
-
 	fd = imsg_get_fd(imsg);
 	peer_id = imsg_get_id(imsg);
 
-	vmc.vmc_kernel = fd;
+	vmc->vmc_kernel = fd;
 
 	errno = 0;
-	if (vm_register(ps, &vmc, &vm, peer_id, 0) == -1)
+	if (vm_register(ps, vmc, &vm, peer_id, 0) == -1)
 		goto fail;
 
+	vm->vm_params.vmc_launchid = vmc->vmc_launchid;
 	vm->vm_state |= VM_STATE_RUNNING;
 	vm->vm_peerid = (uint32_t)-1;
 	vm->vm_kernel = fd;
@@ -590,7 +599,7 @@ config_getvm(struct privsep *ps, struct imsg *imsg)
 	if (fd != -1)
 		close(fd);
 
-	vm_remove(vm, __func__);
+	/* vm_register may return an existing VM on EALREADY. */
 	if (errno == 0)
 		errno = EINVAL;
 
@@ -598,10 +607,10 @@ config_getvm(struct privsep *ps, struct imsg *imsg)
 }
 
 int
-config_getdisk(struct privsep *ps, struct imsg *imsg)
+config_getdisk(struct privsep *ps, struct imsg *imsg, unsigned int n)
 {
 	struct vmd_vm	*vm;
-	unsigned int	 n, idx;
+	unsigned int	 idx;
 	int		 fd;
 	uint32_t	 peer_id;
 
@@ -612,7 +621,6 @@ config_getdisk(struct privsep *ps, struct imsg *imsg)
 		return (-1);
 	}
 
-	n = imsg_uint_read(imsg);
 	fd = imsg_get_fd(imsg);
 
 	if (n >= vm->vm_params.vmc_ndisks || fd == -1) {
@@ -631,10 +639,9 @@ config_getdisk(struct privsep *ps, struct imsg *imsg)
 }
 
 int
-config_getif(struct privsep *ps, struct imsg *imsg)
+config_getif(struct privsep *ps, struct imsg *imsg, unsigned int n)
 {
 	struct vmd_vm	*vm;
-	unsigned int	 n;
 	int		 fd;
 	uint32_t	 peer_id;
 
@@ -645,7 +652,6 @@ config_getif(struct privsep *ps, struct imsg *imsg)
 		return (-1);
 	}
 
-	n = imsg_uint_read(imsg);
 	fd = imsg_get_fd(imsg);
 
 	if (n >= vm->vm_params.vmc_nnics ||
