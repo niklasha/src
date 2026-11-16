@@ -5776,18 +5776,18 @@ vmx_handle_cr0_write(struct vcpu *vcpu, uint64_t r)
 	mask = vcpu->vc_vmx_cr0_fixed1 & ~(uint64_t)CR0_NE;
 	if (~r & mask) {
 		/* Inject #GP, let the guest handle it */
-		DPRINTF("%s: guest set invalid bits in %%cr0. Zeros "
+		DPRINTF("%s: guest set invalid bits in %%cr0. Ones "
 		    "mask=0x%llx, data=0x%llx\n", __func__,
 		    vcpu->vc_vmx_cr0_fixed1, r);
 		vmm_inject_gp(vcpu);
 		return (VMM_ACTION_INJECT);
 	}
 
-	/* Check must-be-0 bits */
+	/* Check must-be-0 bits.  None of them may be set. */
 	mask = vcpu->vc_vmx_cr0_fixed0;
-	if ((r & mask) != mask) {
+	if (r & mask) {
 		/* Inject #GP, let the guest handle it */
-		DPRINTF("%s: guest set invalid bits in %%cr0. Ones "
+		DPRINTF("%s: guest set invalid bits in %%cr0. Zeros "
 		    "mask=0x%llx, data=0x%llx\n", __func__,
 		    vcpu->vc_vmx_cr0_fixed0, r);
 		vmm_inject_gp(vcpu);
