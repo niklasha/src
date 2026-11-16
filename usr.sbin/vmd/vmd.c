@@ -317,6 +317,7 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 	case IMSG_VMDOP_PAUSE_VM:
 	case IMSG_VMDOP_UNPAUSE_VM:
 		vmop_id_read(imsg, &vid);
+		vm_id = vid.vid_id;
 		if (vid.vid_id == 0) {
 			if ((vm = vm_getbyname(vid.vid_name)) == NULL) {
 				res = ENOENT;
@@ -334,6 +335,7 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 			    : IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
 			break;
 		}
+		vm_id = vm->vm_vmid;
 		if (vm_checkperm(vm, &vm->vm_params.vmc_owner,
 		    vid.vid_uid) != 0) {
 			res = EPERM;
@@ -342,7 +344,7 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 			    : IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
 			break;
 		}
-		proc_compose_imsg(ps, PROC_VMM, type, vm->vm_peerid, -1,
+		proc_compose_imsg(ps, PROC_VMM, type, peer_id, -1,
 		    &vid, sizeof(vid));
 		break;
 	case IMSG_VMDOP_DONE:
@@ -357,6 +359,8 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 		break;
 	case IMSG_VMDOP_START_VM_RESPONSE:
 	case IMSG_VMDOP_TERMINATE_VM_RESPONSE:
+	case IMSG_VMDOP_PAUSE_VM_RESPONSE:
+	case IMSG_VMDOP_UNPAUSE_VM_RESPONSE:
 		memset(&vmr, 0, sizeof(vmr));
 		vmr.vmr_result = res;
 		vmr.vmr_id = vm_id;
@@ -389,20 +393,24 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 	switch (type) {
 	case IMSG_VMDOP_PAUSE_VM_RESPONSE:
 		vmop_result_read(imsg, &vmr);
+		proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
+		    &vmr, sizeof(vmr));
 		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
 			break;
-		proc_compose_imsg(ps, PROC_CONTROL, type, vm->vm_peerid, -1,
-		    &vmr, sizeof(vmr));
+		if (vmr.vmr_result != 0)
+			break;
 		log_info("%s: paused vm %d successfully",
 		    vm->vm_params.vmc_name, vm->vm_vmid);
 		vm->vm_state |= VM_STATE_PAUSED;
 		break;
 	case IMSG_VMDOP_UNPAUSE_VM_RESPONSE:
 		vmop_result_read(imsg, &vmr);
+		proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
+		    &vmr, sizeof(vmr));
 		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
 			break;
-		proc_compose_imsg(ps, PROC_CONTROL, type, vm->vm_peerid, -1,
-		    &vmr, sizeof(vmr));
+		if (vmr.vmr_result != 0)
+			break;
 		log_info("%s: unpaused vm %d successfully.",
 		    vm->vm_params.vmc_name, vm->vm_vmid);
 		vm->vm_state &= ~VM_STATE_PAUSED;

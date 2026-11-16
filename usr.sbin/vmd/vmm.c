@@ -244,8 +244,10 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 			cmd = IMSG_VMDOP_PAUSE_VM_RESPONSE;
 			break;
 		}
-		imsg_compose_event(&vm->vm_iev, type, -1, pid,
-		    imsg_get_fd(imsg), &vid, sizeof(vid));
+		if (vmm_pause(vm, type, vm_id, pid, &vid) == -1) {
+			res = errno;
+			cmd = IMSG_VMDOP_PAUSE_VM_RESPONSE;
+		}
 		break;
 	case IMSG_VMDOP_UNPAUSE_VM:
 		vmop_id_read(imsg, &vid);
@@ -255,8 +257,10 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 			cmd = IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
 			break;
 		}
-		imsg_compose_event(&vm->vm_iev, type, -1, pid,
-		    imsg_get_fd(imsg), &vid, sizeof(vid));
+		if (vmm_pause(vm, type, vm_id, pid, &vid) == -1) {
+			res = errno;
+			cmd = IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
+		}
 		break;
 	case IMSG_VMDOP_PRIV_GET_ADDR_RESPONSE:
 		vmop_addr_result_read(imsg, &var);
@@ -393,6 +397,7 @@ vmm_sighdlr(int sig, short event, void *arg)
 					    "termination of VM %u to "
 					    "parent", vm->vm_vmid);
 				event_del(&vm->vm_timeout_ev);
+				vmm_pause_done(vm, EIO);
 
 				/*
 				 * M3b Phase B: a transparent viofs for this VM
@@ -436,6 +441,7 @@ vmm_shutdown(void)
 		if (vm->vm_pid > 0)
 			kill(vm->vm_pid, SIGKILL);
 		event_del(&vm->vm_timeout_ev);
+		vmm_pause_done(vm, EIO);
 		vm_remove(vm, __func__);
 	}
 }
@@ -527,13 +533,7 @@ vmm_dispatch_vm(int fd, short event, void *arg)
 			break;
 		case IMSG_VMDOP_PAUSE_VM_RESPONSE:
 		case IMSG_VMDOP_UNPAUSE_VM_RESPONSE:
-			for (i = 0; i < nitems(procs); i++) {
-				if (procs[i].p_id == PROC_PARENT) {
-					proc_forward_imsg(procs[i].p_ps,
-					    &imsg, PROC_PARENT, -1);
-					break;
-				}
-			}
+			vmm_pause_reply(vm, &imsg);
 			break;
 
 		case IMSG_VMDOP_DEV_LAUNCH_REQUEST:
@@ -563,6 +563,68 @@ vmm_dispatch_vm(int fd, short event, void *arg)
 		imsg_free(&imsg);
 	}
 	imsg_event_add(iev);
+}
+
+/*
+ * The VM child may echo arbitrary peer ids. Keep the control requester only
+ * in VMM and accept one expected reply; concurrent operations get EBUSY.
+ */
+int
+vmm_pause(struct vmd_vm *vm, uint32_t type, uint32_t peerid, pid_t pid,
+    struct vmop_id *vid)
+{
+	uint32_t response;
+
+	if (type == IMSG_VMDOP_PAUSE_VM)
+		response = IMSG_VMDOP_PAUSE_VM_RESPONSE;
+	else if (type == IMSG_VMDOP_UNPAUSE_VM)
+		response = IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
+	else {
+		errno = EINVAL;
+		return (-1);
+	}
+	if (vm->vm_pause_response != 0) {
+		errno = EBUSY;
+		return (-1);
+	}
+	if (imsg_compose_event(&vm->vm_iev, type, 0, pid, -1,
+	    vid, sizeof(*vid)) == -1)
+		return (-1);
+	vm->vm_pause_peerid = peerid;
+	vm->vm_pause_response = response;
+	return (0);
+}
+
+void
+vmm_pause_reply(struct vmd_vm *vm, struct imsg *imsg)
+{
+	struct vmop_result vmr;
+
+	if (vm->vm_pause_response == 0 ||
+	    imsg_get_type(imsg) != vm->vm_pause_response)
+		return;
+	vmop_result_read(imsg, &vmr);
+	vmm_pause_done(vm, vmr.vmr_result);
+}
+
+/* Also complete pending requests when their VM exits or is reset. */
+void
+vmm_pause_done(struct vmd_vm *vm, int result)
+{
+	struct vmop_result vmr;
+	uint32_t type, peerid;
+
+	if ((type = vm->vm_pause_response) == 0)
+		return;
+	peerid = vm->vm_pause_peerid;
+	vm->vm_pause_response = 0;
+	vm->vm_pause_peerid = 0;
+	memset(&vmr, 0, sizeof(vmr));
+	vmr.vmr_id = vm->vm_vmid;
+	vmr.vmr_result = result;
+	if (proc_compose_imsg(&env->vmd_ps, PROC_PARENT, type, peerid, -1,
+	    &vmr, sizeof(vmr)) == -1)
+		log_warn("%s: cannot complete pause request", __func__);
 }
 
 int
