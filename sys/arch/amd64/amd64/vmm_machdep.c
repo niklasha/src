@@ -7477,7 +7477,7 @@ int
 vmm_alloc_vpid_vcpu(uint16_t *vpid, struct vcpu *vcpu)
 {
 	uint16_t i, minasid;
-	uint8_t idx, bit;
+	u_int idx, bit;
 	struct vmm_softc *sc = vmm_softc;
 
 	rw_enter_write(&vmm_softc->vpid_lock);
@@ -7530,7 +7530,7 @@ vmm_alloc_asid(uint16_t *asid, struct vcpu *vcpu)
 void
 vmm_free_vpid(uint16_t vpid)
 {
-	uint8_t idx, bit;
+	u_int idx, bit;
 	struct vmm_softc *sc = vmm_softc;
 
 	rw_enter_write(&vmm_softc->vpid_lock);
