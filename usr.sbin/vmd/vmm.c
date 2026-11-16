@@ -113,8 +113,11 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct vmd_vm		*vm = NULL;
 	struct vmop_id		 vid;
 	struct vmop_result	 vmr;
+	struct vmop_create_params vmc;
+	struct vmop_start	 vms;
 	struct vmop_addr_result  var;
 	uint32_t		 id = 0, vm_id, type;
+	uint64_t		 launchid = 0;
 	pid_t			 pid, vm_pid = 0;
 	unsigned int		 mode, flags;
 
@@ -124,9 +127,31 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	/* Parent uses peer id to communicate vm id. */
 	vm_id = imsg_get_id(imsg);
 
+	/* Validate every START fragment before it can alter a registration. */
+	switch (type) {
+	case IMSG_VMDOP_START_VM_CDROM:
+	case IMSG_VMDOP_START_VM_DISK:
+	case IMSG_VMDOP_START_VM_IF:
+	case IMSG_VMDOP_START_VM_END:
+		if (imsg_get_data(imsg, &vms, sizeof(vms)) == -1)
+			fatalx("%s: invalid start fragment", __func__);
+		launchid = vms.vms_launchid;
+		if (vm_getbylaunchid(vm_id, launchid) == NULL) {
+			close_fd(imsg_get_fd(imsg));
+			res = ENOENT;
+			cmd = IMSG_VMDOP_START_VM_RESPONSE;
+			goto respond;
+		}
+		break;
+	}
+
 	switch (type) {
 	case IMSG_VMDOP_START_VM_REQUEST:
-		res = config_getvm(ps, imsg);
+		vmop_create_params_read(imsg, &vmc);
+		launchid = vmc.vmc_launchid;
+		if (launchid == 0)
+			fatalx("%s: missing launch identity", __func__);
+		res = config_getvm(ps, imsg, &vmc);
 		if (res == -1) {
 			res = errno;
 			cmd = IMSG_VMDOP_START_VM_RESPONSE;
@@ -140,14 +165,14 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		}
 		break;
 	case IMSG_VMDOP_START_VM_DISK:
-		res = config_getdisk(ps, imsg);
+		res = config_getdisk(ps, imsg, vms.vms_index);
 		if (res == -1) {
 			res = errno;
 			cmd = IMSG_VMDOP_START_VM_RESPONSE;
 		}
 		break;
 	case IMSG_VMDOP_START_VM_IF:
-		res = config_getif(ps, imsg);
+		res = config_getif(ps, imsg, vms.vms_index);
 		if (res == -1) {
 			res = errno;
 			cmd = IMSG_VMDOP_START_VM_RESPONSE;
@@ -160,6 +185,7 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	case IMSG_VMDOP_TERMINATE_VM_REQUEST:
 		vmop_id_read(imsg, &vid);
 		id = vid.vid_id;
+		launchid = vid.vid_launchid;
 		flags = vid.vid_flags;
 
 		DPRINTF("%s: recv'ed TERMINATE_VM for %d", __func__, id);
@@ -168,7 +194,7 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 
 		if (id == 0) {
 			res = ENOENT;
-		} else if ((vm = vm_getbyvmid(id)) != NULL) {
+		} else if ((vm = vm_getbylaunchid(id, launchid)) != NULL) {
 			if (flags & VMOP_FORCE) {
 				vm->vm_state |= VM_STATE_SHUTDOWN;
 				res = terminate_vm(vm);
@@ -238,7 +264,8 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	case IMSG_VMDOP_PAUSE_VM:
 		vmop_id_read(imsg, &vid);
 		id = vid.vid_id;
-		if ((vm = vm_getbyvmid(id)) == NULL) {
+		launchid = vid.vid_launchid;
+		if ((vm = vm_getbylaunchid(id, launchid)) == NULL) {
 			res = ENOENT;
 			cmd = IMSG_VMDOP_PAUSE_VM_RESPONSE;
 			break;
@@ -251,7 +278,8 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	case IMSG_VMDOP_UNPAUSE_VM:
 		vmop_id_read(imsg, &vid);
 		id = vid.vid_id;
-		if ((vm = vm_getbyvmid(id)) == NULL) {
+		launchid = vid.vid_launchid;
+		if ((vm = vm_getbylaunchid(id, launchid)) == NULL) {
 			res = ENOENT;
 			cmd = IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
 			break;
@@ -263,7 +291,8 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		break;
 	case IMSG_VMDOP_PRIV_GET_ADDR_RESPONSE:
 		vmop_addr_result_read(imsg, &var);
-		if ((vm = vm_getbyvmid(var.var_vmid)) == NULL) {
+		if ((vm = vm_getbylaunchid(var.var_vmid,
+		    var.var_launchid)) == NULL) {
 			res = ENOENT;
 			break;
 		}
@@ -285,13 +314,14 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		return (-1);
 	}
 
+ respond:
 	switch (cmd) {
 	case 0:
 		break;
 	case IMSG_VMDOP_START_VM_RESPONSE:
 		if (res != 0) {
 			/* Remove local reference if it exists */
-			if ((vm = vm_getbyvmid(vm_id)) != NULL) {
+			if ((vm = vm_getbylaunchid(vm_id, launchid)) != NULL) {
 				log_debug("%s: removing vm, START_VM_RESPONSE",
 				    __func__);
 				vm_remove(vm, __func__);
@@ -305,6 +335,7 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	case IMSG_VMDOP_TERMINATE_VM_RESPONSE:
 		memset(&vmr, 0, sizeof(vmr));
 		vmr.vmr_result = res;
+		vmr.vmr_launchid = launchid;
 		vmr.vmr_id = id;
 		vmr.vmr_pid = vm_pid;
 		if (proc_compose_imsg(ps, PROC_PARENT, cmd, vm_id, -1, &vmr,
@@ -367,6 +398,7 @@ vmm_sighdlr(int sig, short event, void *arg)
 				memset(&vmr, 0, sizeof(vmr));
 				vmr.vmr_result = ret;
 				vmr.vmr_id = vm->vm_vmid;
+				vmr.vmr_launchid = vm->vm_params.vmc_launchid;
 				if (proc_compose_imsg(ps, PROC_PARENT,
 				    IMSG_VMDOP_TERMINATE_VM_EVENT,
 				    vm->vm_peerid, -1, &vmr, sizeof(vmr)) == -1)
@@ -559,6 +591,7 @@ vmm_pause_done(struct vmd_vm *vm, int result)
 	vm->vm_pause_peerid = 0;
 	memset(&vmr, 0, sizeof(vmr));
 	vmr.vmr_id = vm->vm_vmid;
+	vmr.vmr_launchid = vm->vm_params.vmc_launchid;
 	vmr.vmr_result = result;
 	if (proc_compose_imsg(&env->vmd_ps, PROC_PARENT, type, peerid, -1,
 	    &vmr, sizeof(vmr)) == -1)
@@ -881,6 +914,7 @@ get_info_vm(struct privsep *ps, struct imsg *imsg)
 		vir.vir_ncpus = vm->vm_params.vmc_ncpus;
 		vir.vir_creator_pid = vm->vm_pid;
 		vir.vir_id = vm->vm_vmid;
+		vir.vir_launchid = vm->vm_params.vmc_launchid;
 		strlcpy(vir.vir_name, vm->vm_params.vmc_name, sizeof(vir.vir_name));
 
 		if (proc_compose_imsg(ps, PROC_PARENT,

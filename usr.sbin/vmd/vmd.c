@@ -204,6 +204,7 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 		if (type == IMSG_VMDOP_TERMINATE_VM_REQUEST) {
 			memset(&vid, 0, sizeof(vid));
 			vid.vid_id = vm_id;
+			vid.vid_launchid = vm->vm_params.vmc_launchid;
 			vid.vid_flags = flags;
 
 			if (proc_compose_imsg(ps, PROC_VMM, type, peer_id,
@@ -276,6 +277,14 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 			    : IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
 			break;
 		}
+		if (!(vm->vm_state & VM_STATE_RUNNING)) {
+			res = ENOENT;
+			cmd = type == IMSG_VMDOP_PAUSE_VM
+			    ? IMSG_VMDOP_PAUSE_VM_RESPONSE
+			    : IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
+			break;
+		}
+		vid.vid_launchid = vm->vm_params.vmc_launchid;
 		proc_compose_imsg(ps, PROC_VMM, type, peer_id, -1,
 		    &vid, sizeof(vid));
 		break;
@@ -327,7 +336,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		vmop_result_read(imsg, &vmr);
 		proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
 		    &vmr, sizeof(vmr));
-		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
+		if ((vm = vm_getbylaunchid(vmr.vmr_id,
+		    vmr.vmr_launchid)) == NULL)
 			break;
 		if (vmr.vmr_result != 0)
 			break;
@@ -339,7 +349,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		vmop_result_read(imsg, &vmr);
 		proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
 		    &vmr, sizeof(vmr));
-		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
+		if ((vm = vm_getbylaunchid(vmr.vmr_id,
+		    vmr.vmr_launchid)) == NULL)
 			break;
 		if (vmr.vmr_result != 0)
 			break;
@@ -349,7 +360,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		break;
 	case IMSG_VMDOP_START_VM_RESPONSE:
 		vmop_result_read(imsg, &vmr);
-		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
+		if ((vm = vm_getbylaunchid(vmr.vmr_id,
+		    vmr.vmr_launchid)) == NULL)
 			break;
 		vm->vm_pid = vmr.vmr_pid;
 
@@ -399,7 +411,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 			proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
 			    &vmr, sizeof(vmr));
 		} else {
-			if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
+			if ((vm = vm_getbylaunchid(vmr.vmr_id,
+			    vmr.vmr_launchid)) == NULL)
 				break;
 			/* Mark VM as shutting down */
 			vm->vm_state |= VM_STATE_SHUTDOWN;
@@ -409,7 +422,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		vmop_result_read(imsg, &vmr);
 		DPRINTF("%s: handling TERMINATE_EVENT for vm id %d ret %d",
 		    __func__, vmr.vmr_id, vmr.vmr_result);
-		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL) {
+		if ((vm = vm_getbylaunchid(vmr.vmr_id,
+		    vmr.vmr_launchid)) == NULL) {
 			log_debug("%s: vm %d is no longer available",
 			    __func__, vmr.vmr_id);
 			break;
@@ -433,18 +447,19 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		break;
 	case IMSG_VMDOP_GET_INFO_VM_DATA:
 		vmop_info_result_read(imsg, &vir);
-		if ((vm = vm_getbyvmid(vir.vir_id)) != NULL) {
-			memset(vir.vir_ttyname, 0, sizeof(vir.vir_ttyname));
-			if (vm->vm_ttyname[0] != '\0')
-				strlcpy(vir.vir_ttyname, vm->vm_ttyname,
-				    sizeof(vir.vir_ttyname));
-			log_debug("%s: running vm: %d, vm_state: 0x%x",
-			    __func__, vm->vm_vmid, vm->vm_state);
-			vir.vir_state = vm->vm_state;
-			/* get the user id who started the vm */
-			vir.vir_uid = vm->vm_uid;
-			vir.vir_gid = vm->vm_params.vmc_owner.gid;
-		}
+		if ((vm = vm_getbylaunchid(vir.vir_id,
+		    vir.vir_launchid)) == NULL)
+			break;
+		memset(vir.vir_ttyname, 0, sizeof(vir.vir_ttyname));
+		if (vm->vm_ttyname[0] != '\0')
+			strlcpy(vir.vir_ttyname, vm->vm_ttyname,
+			    sizeof(vir.vir_ttyname));
+		log_debug("%s: running vm: %d, vm_state: 0x%x",
+		    __func__, vm->vm_vmid, vm->vm_state);
+		vir.vir_state = vm->vm_state;
+		/* get the user id who started the vm */
+		vir.vir_uid = vm->vm_uid;
+		vir.vir_gid = vm->vm_params.vmc_owner.gid;
 		if (proc_compose_imsg(ps,
 		    peer_id == IMSG_AGENTX_PEERID ? PROC_AGENTX : PROC_CONTROL,
 		    type, peer_id, -1, &vir, sizeof(vir)) == -1) {
@@ -994,6 +1009,30 @@ vm_getbyvmid(uint32_t vmid)
 	return (NULL);
 }
 
+/* A VM id names a configuration; a launch id names one execution of it. */
+struct vmd_vm *
+vm_getbylaunchid(uint32_t vmid, uint64_t launchid)
+{
+	struct vmd_vm	*vm;
+
+	if (launchid == 0 || (vm = vm_getbyvmid(vmid)) == NULL ||
+	    vm->vm_params.vmc_launchid != launchid)
+		return (NULL);
+	return (vm);
+}
+
+int
+vm_newlaunch(struct vmd_vm *vm)
+{
+	/* Refuse exhaustion instead of making an old message current again. */
+	if (env->vmd_launchid == UINT64_MAX) {
+		errno = EOVERFLOW;
+		return (-1);
+	}
+	vm->vm_params.vmc_launchid = ++env->vmd_launchid;
+	return (0);
+}
+
 struct vmd_vm *
 vm_getbyname(const char *name)
 {
@@ -1036,6 +1075,7 @@ vm_stop(struct vmd_vm *vm, int keeptty, const char *caller)
 	    vm->vm_vmid, keeptty ? ", keeping tty open" : "");
 
 	vm->vm_state &= ~(VM_STATE_RUNNING | VM_STATE_SHUTDOWN);
+	vm->vm_params.vmc_launchid = 0;
 	/* Command-line CPU counts override one boot, not vm.conf. */
 	vm->vm_params.vmc_ncpus = vm->vm_ncpus_config;
 
@@ -1227,6 +1267,8 @@ vm_register(struct privsep *ps, struct vmop_create_params *vmc,
 		goto fail;
 
 	memcpy(&vm->vm_params, vmc, sizeof(vm->vm_params));
+	/* Only the parent allocates launch identities, never control clients. */
+	vm->vm_params.vmc_launchid = 0;
 	vmc = &vm->vm_params;
 	vm->vm_ncpus_config = vmc->vmc_ncpus;
 	vm->vm_pid = -1;

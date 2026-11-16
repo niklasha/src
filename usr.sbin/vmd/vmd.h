@@ -166,7 +166,14 @@ enum imsg_type {
 	IMSG_DEVOP_VIONET_MSG,
 };
 
+/* Remaining messages in a multipart START request identify the same launch. */
+struct vmop_start {
+	uint64_t		 vms_launchid;
+	unsigned int		 vms_index;
+};
+
 struct vmop_result {
+	uint64_t		 vmr_launchid;
 	int			 vmr_result;
 	uint32_t		 vmr_id;
 	pid_t			 vmr_pid;
@@ -174,6 +181,7 @@ struct vmop_result {
 };
 
 struct vmop_info_result {
+	uint64_t		 vir_launchid;
 	size_t			 vir_memory_size;
 	size_t			 vir_used_size;
 	size_t			 vir_ncpus;
@@ -189,6 +197,7 @@ struct vmop_info_result {
 };
 
 struct vmop_id {
+	uint64_t		 vid_launchid;
 	uint32_t		 vid_id;
 	char			 vid_name[VMM_MAX_NAME_LEN];
 	uid_t			 vid_uid;
@@ -206,11 +215,13 @@ struct vmop_ifreq {
 };
 
 struct vmop_addr_req {
+	uint64_t		 var_launchid;
 	uint32_t		 var_vmid;
 	unsigned int		 var_nic_idx;
 };
 
 struct vmop_addr_result {
+	uint64_t		 var_launchid;
 	uint32_t		 var_vmid;
 	unsigned int		 var_nic_idx;
 	uint8_t			 var_addr[ETHER_ADDR_LEN];
@@ -229,6 +240,7 @@ enum vm_disk_fmt {
 };
 
 struct vmop_create_params {
+	uint64_t		 vmc_launchid;
 	/* vm identifying information */
 	uint32_t		 vmc_id;
 	char			 vmc_name[VMM_MAX_NAME_LEN];
@@ -421,6 +433,8 @@ struct vmd_config {
 };
 
 struct vmd {
+	/* Never reset with the configuration or reuse a launch identity. */
+	uint64_t		 vmd_launchid;
 	struct privsep		 vmd_ps;
 	const char		*vmd_conffile;
 	char			 vmd_execpath[PATH_MAX];
@@ -505,6 +519,8 @@ ssize_t	 decode_udp_ip_header(unsigned char *, size_t, size_t,
 /* vmd.c */
 int	 vmd_reload(unsigned int, const char *);
 struct vmd_vm *vm_getbyvmid(uint32_t);
+struct vmd_vm *vm_getbylaunchid(uint32_t, uint64_t);
+int	 vm_newlaunch(struct vmd_vm *);
 struct vmd_vm *vm_getbyname(const char *);
 struct vmd_vm *vm_getbypid(pid_t);
 void	 vm_stop(struct vmd_vm *, int, const char *);
@@ -610,9 +626,10 @@ int	 config_setconfig(struct vmd *);
 int	 config_getconfig(struct vmd *, struct imsg *);
 int	 config_setreset(struct vmd *, unsigned int);
 int	 config_setvm(struct privsep *, struct vmd_vm *, uint32_t, uid_t);
-int	 config_getvm(struct privsep *, struct imsg *);
-int	 config_getdisk(struct privsep *, struct imsg *);
-int	 config_getif(struct privsep *, struct imsg *);
+int	 config_getvm(struct privsep *, struct imsg *,
+	    struct vmop_create_params *);
+int	 config_getdisk(struct privsep *, struct imsg *, unsigned int);
+int	 config_getif(struct privsep *, struct imsg *, unsigned int);
 int	 config_getcdrom(struct privsep *, struct imsg *);
 
 /* vm_agentx.c */
