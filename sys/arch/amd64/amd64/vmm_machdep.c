@@ -6681,7 +6681,7 @@ vmm_handle_cpuid_0xd(struct vcpu *vcpu, uint32_t subleaf, uint64_t *rax,
 		eax &= XSAVE_XSAVEOPT | XSAVE_XGETBV1;
 		ebx = 0;	/* no xsavec or xsaves for now */
 		ecx = edx = 0;	/* no xsaves for now */
-	} else if ((1ULL << subleaf) == XFEATURE_PKRU) {
+	} else if (subleaf < 63 && (1ULL << subleaf) == XFEATURE_PKRU) {
 		if (vmm_softc->sc_md.pkru_enabled) {
 			eax = sizeof(uint64_t);		/* size of PKRU area */
 			ebx = sizeof(struct savefpu);	/* offset of area */
