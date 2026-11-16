@@ -934,6 +934,7 @@ out:
  * Check if we need to (temporarily) stop running the VCPU for some reason,
  * such as:
  * - the VM was requested to terminate
+ * - the device is quiescing for suspend
  * - the proc running this VCPU has pending signals
  * - the scheduler asks us to yield
  *
@@ -950,6 +951,9 @@ vcpu_must_yield(struct vcpu *vcpu)
 	struct cpu_info *ci;
 
 	if (atomic_load_int(&vcpu->vc_state) == VCPU_STATE_REQTERM)
+		return (1);
+
+	if (atomic_load_int(&vmm_softc->sc_status) != VMM_ACTIVE)
 		return (1);
 
 	if (SIGPENDING(curproc) != 0)
