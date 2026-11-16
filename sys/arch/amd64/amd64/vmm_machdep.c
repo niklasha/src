@@ -7538,15 +7538,20 @@ vmm_gpa_is_valid(struct vcpu *vcpu, paddr_t gpa, size_t obj_size)
 	struct vm_mem_range *vmr;
 	size_t i;
 
-	for (i = 0; i < vm->vm_nmemranges; ++i) {
+	if (obj_size == 0)
+		return (0);
+
+	for (i = 0; i < vm->vm_nmemranges; i++) {
 		vmr = &vm->vm_memranges[i];
-		if (vmr->vmr_size >= obj_size &&
-		    vmr->vmr_gpa <= gpa &&
-		    gpa < (vmr->vmr_gpa + vmr->vmr_size - obj_size)) {
-		    return 1;
-		}
+		/* Reserved BIOS/ACPI ranges have backing; MMIO does not. */
+		if (vmr->vmr_type != VM_MEM_RAM &&
+		    vmr->vmr_type != VM_MEM_RESERVED)
+			continue;
+		if (gpa >= vmr->vmr_gpa && obj_size <= vmr->vmr_size &&
+		    gpa - vmr->vmr_gpa <= vmr->vmr_size - obj_size)
+			return (1);
 	}
-	return 0;
+	return (0);
 }
 
 /*
