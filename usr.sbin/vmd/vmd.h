@@ -334,6 +334,9 @@ struct vmd_vm {
 	uint32_t		 vm_vmid;	/* vmd(8) identifier */
 	int			 vm_fd;		/* vmm(4) vm file descriptor */
 	uint32_t		 vm_peerid;
+	/* VMM-owned correlation for one outstanding pause/unpause request. */
+	uint32_t		 vm_pause_peerid;
+	uint32_t		 vm_pause_response;
 
 	/* AMD SEV features */
 	uint32_t		 vm_sev_handle;
@@ -543,6 +546,10 @@ int	 vm_priv_addr6(struct local_prefix *, uint32_t, int, int,
 /* vmm.c */
 void	 vmm(struct privsep *, struct privsep_proc *);
 void	 vmm_shutdown(void);
+int	 vmm_pause(struct vmd_vm *, uint32_t, uint32_t, pid_t,
+	    struct vmop_id *);
+void	 vmm_pause_reply(struct vmd_vm *, struct imsg *);
+void	 vmm_pause_done(struct vmd_vm *, int);
 int	 opentap(char *);
 int	 fd_hasdata(int);
 int	 vmm_pipe(struct vmd_vm *, int, void (*)(int, short, void *));
