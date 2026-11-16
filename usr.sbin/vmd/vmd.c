@@ -81,11 +81,11 @@ int		 viofs_dispatch_parent(int, struct privsep_proc *,
 		    struct imsg *);
 static pid_t	 parent_launch_viofs(struct vmop_dev_launch *, int, int,
 		    int *);
-static int	 parent_dev_track(uint32_t, pid_t);
+static int	 parent_dev_track(uint32_t, uint64_t, pid_t);
 static void	 parent_dev_untrack_pid(pid_t);
-static void	 parent_dev_reap_vmid(uint32_t);
+static void	 parent_dev_reap_vmid(uint32_t, uint64_t);
 static struct dev_launch_pending *
-		 dev_launch_find(uint32_t);
+		 dev_launch_find(uint32_t, uint64_t);
 static void	 parent_sighdlr(int, short, void *);
 
 struct vmd	*env;
@@ -147,6 +147,7 @@ static SLIST_HEAD(, dev_launch_pending) dev_launch_pending =
  * long-lived privsep children, which proc_kill() reaps at daemon teardown.
  */
 struct dev_track {
+	uint64_t		 launchid;
 	uint32_t		 vmid;
 	pid_t			 pid;
 	SLIST_ENTRY(dev_track)	 entry;
@@ -272,6 +273,7 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 		if (type == IMSG_VMDOP_TERMINATE_VM_REQUEST) {
 			memset(&vid, 0, sizeof(vid));
 			vid.vid_id = vm_id;
+			vid.vid_launchid = vm->vm_params.vmc_launchid;
 			vid.vid_flags = flags;
 
 			if (proc_compose_imsg(ps, PROC_VMM, type, peer_id,
@@ -344,6 +346,14 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 			    : IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
 			break;
 		}
+		if (!(vm->vm_state & VM_STATE_RUNNING)) {
+			res = ENOENT;
+			cmd = type == IMSG_VMDOP_PAUSE_VM
+			    ? IMSG_VMDOP_PAUSE_VM_RESPONSE
+			    : IMSG_VMDOP_UNPAUSE_VM_RESPONSE;
+			break;
+		}
+		vid.vid_launchid = vm->vm_params.vmc_launchid;
 		proc_compose_imsg(ps, PROC_VMM, type, peer_id, -1,
 		    &vid, sizeof(vid));
 		break;
@@ -395,7 +405,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		vmop_result_read(imsg, &vmr);
 		proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
 		    &vmr, sizeof(vmr));
-		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
+		if ((vm = vm_getbylaunchid(vmr.vmr_id,
+		    vmr.vmr_launchid)) == NULL)
 			break;
 		if (vmr.vmr_result != 0)
 			break;
@@ -407,7 +418,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		vmop_result_read(imsg, &vmr);
 		proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
 		    &vmr, sizeof(vmr));
-		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
+		if ((vm = vm_getbylaunchid(vmr.vmr_id,
+		    vmr.vmr_launchid)) == NULL)
 			break;
 		if (vmr.vmr_result != 0)
 			break;
@@ -417,7 +429,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		break;
 	case IMSG_VMDOP_START_VM_RESPONSE:
 		vmop_result_read(imsg, &vmr);
-		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
+		if ((vm = vm_getbylaunchid(vmr.vmr_id,
+		    vmr.vmr_launchid)) == NULL)
 			break;
 		vm->vm_pid = vmr.vmr_pid;
 
@@ -467,7 +480,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 			proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
 			    &vmr, sizeof(vmr));
 		} else {
-			if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL)
+			if ((vm = vm_getbylaunchid(vmr.vmr_id,
+			    vmr.vmr_launchid)) == NULL)
 				break;
 			/* Mark VM as shutting down */
 			vm->vm_state |= VM_STATE_SHUTDOWN;
@@ -477,7 +491,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		vmop_result_read(imsg, &vmr);
 		DPRINTF("%s: handling TERMINATE_EVENT for vm id %d ret %d",
 		    __func__, vmr.vmr_id, vmr.vmr_result);
-		if ((vm = vm_getbyvmid(vmr.vmr_id)) == NULL) {
+		if ((vm = vm_getbylaunchid(vmr.vmr_id,
+		    vmr.vmr_launchid)) == NULL) {
 			log_debug("%s: vm %d is no longer available",
 			    __func__, vmr.vmr_id);
 			break;
@@ -501,18 +516,19 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		break;
 	case IMSG_VMDOP_GET_INFO_VM_DATA:
 		vmop_info_result_read(imsg, &vir);
-		if ((vm = vm_getbyvmid(vir.vir_id)) != NULL) {
-			memset(vir.vir_ttyname, 0, sizeof(vir.vir_ttyname));
-			if (vm->vm_ttyname[0] != '\0')
-				strlcpy(vir.vir_ttyname, vm->vm_ttyname,
-				    sizeof(vir.vir_ttyname));
-			log_debug("%s: running vm: %d, vm_state: 0x%x",
-			    __func__, vm->vm_vmid, vm->vm_state);
-			vir.vir_state = vm->vm_state;
-			/* get the user id who started the vm */
-			vir.vir_uid = vm->vm_uid;
-			vir.vir_gid = vm->vm_params.vmc_owner.gid;
-		}
+		if ((vm = vm_getbylaunchid(vir.vir_id,
+		    vir.vir_launchid)) == NULL)
+			break;
+		memset(vir.vir_ttyname, 0, sizeof(vir.vir_ttyname));
+		if (vm->vm_ttyname[0] != '\0')
+			strlcpy(vir.vir_ttyname, vm->vm_ttyname,
+			    sizeof(vir.vir_ttyname));
+		log_debug("%s: running vm: %d, vm_state: 0x%x",
+		    __func__, vm->vm_vmid, vm->vm_state);
+		vir.vir_state = vm->vm_state;
+		/* get the user id who started the vm */
+		vir.vir_uid = vm->vm_uid;
+		vir.vir_gid = vm->vm_params.vmc_owner.gid;
 		if (proc_compose_imsg(ps,
 		    peer_id == IMSG_AGENTX_PEERID ? PROC_AGENTX : PROC_CONTROL,
 		    type, peer_id, -1, &vir, sizeof(vir)) == -1) {
@@ -583,7 +599,8 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 			    vdl.vdl_devtype);
 			goto dev_launch_reject;
 		}
-		if ((dvm = vm_getbyvmid(peer_id)) == NULL) {
+		if ((dvm = vm_getbylaunchid(peer_id,
+		    vdl.vdl_launchid)) == NULL) {
 			log_warnx("%s: dev launch for unknown vmid %u",
 			    __func__, peer_id);
 			goto dev_launch_reject;
@@ -660,6 +677,10 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 
 		afd = imsg_get_fd(imsg);
 		vmop_dev_launch_read(imsg, &vdl);
+		if (vm_getbylaunchid(peer_id, vdl.vdl_launchid) == NULL) {
+			close_fd(afd);
+			break;
+		}
 		if (proc_compose_imsg(ps, PROC_VIOFS,
 		    IMSG_VMDOP_DEV_LAUNCH_FD_ASYNC, peer_id, afd, &vdl,
 		    sizeof(vdl)) == -1) {
@@ -690,12 +711,12 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
  * the FD_ASYNC half completes it).  Keyed by vmid == imsg peerid.
  */
 static struct dev_launch_pending *
-dev_launch_find(uint32_t vmid)
+dev_launch_find(uint32_t vmid, uint64_t launchid)
 {
 	struct dev_launch_pending	*pend;
 
 	SLIST_FOREACH(pend, &dev_launch_pending, entry)
-		if (pend->vmid == vmid)
+		if (pend->vmid == vmid && pend->vdl.vdl_launchid == launchid)
 			return (pend);
 	return (NULL);
 }
@@ -705,13 +726,14 @@ dev_launch_find(uint32_t vmid)
  * ever reaps its own viofs children (never the long-lived privsep children).
  */
 static int
-parent_dev_track(uint32_t vmid, pid_t pid)
+parent_dev_track(uint32_t vmid, uint64_t launchid, pid_t pid)
 {
 	struct dev_track	*dt;
 
 	if ((dt = calloc(1, sizeof(*dt))) == NULL)
 		return (-1);
 	dt->vmid = vmid;
+	dt->launchid = launchid;
 	dt->pid = pid;
 	SLIST_INSERT_HEAD(&dev_track_list, dt, entry);
 	return (0);
@@ -741,7 +763,7 @@ parent_dev_untrack_pid(pid_t pid)
  * exits on its own; we only mop up the zombie.
  */
 static void
-parent_dev_reap_vmid(uint32_t vmid)
+parent_dev_reap_vmid(uint32_t vmid, uint64_t launchid)
 {
 	struct dev_track		*dt, *tmp;
 	struct dev_launch_pending	*pend, *ptmp;
@@ -753,7 +775,7 @@ parent_dev_reap_vmid(uint32_t vmid)
 	 * the sync fd, which would otherwise leak for the life of the daemon.
 	 */
 	SLIST_FOREACH_SAFE(pend, &dev_launch_pending, entry, ptmp) {
-		if (pend->vmid != vmid)
+		if (pend->vmid != vmid || pend->vdl.vdl_launchid != launchid)
 			continue;
 		close_fd(pend->sync_fd);
 		close_fd(pend->async_fd);
@@ -763,7 +785,7 @@ parent_dev_reap_vmid(uint32_t vmid)
 	}
 
 	SLIST_FOREACH_SAFE(dt, &dev_track_list, entry, tmp) {
-		if (dt->vmid != vmid)
+		if (dt->vmid != vmid || dt->launchid != launchid)
 			continue;
 		if (waitpid(dt->pid, &status, WNOHANG) == 0) {
 			/*
@@ -987,7 +1009,7 @@ parent_launch_viofs(struct vmop_dev_launch *vdl, int sync_fd, int async_fd,
 	}
 
 	/* PROC_VIOFS: track the pid for the SIGCHLD reaper / reap-request. */
-	if (parent_dev_track(vdl->vdl_vmid, pid) == -1)
+	if (parent_dev_track(vdl->vdl_vmid, vdl->vdl_launchid, pid) == -1)
 		log_warnx("%s: could not track dev pid %d (vm %u)", __func__,
 		    pid, vdl->vdl_vmid);
 
@@ -1012,6 +1034,8 @@ vmd_dispatch_viofs(int fd, struct privsep_proc *p, struct imsg *imsg)
 	switch (type) {
 	case IMSG_VMDOP_DEV_LAUNCH_RESPONSE:
 		vmop_dev_launch_read(imsg, &vdl);
+		if (vm_getbylaunchid(peer_id, vdl.vdl_launchid) == NULL)
+			break;
 		(void)proc_compose_imsg(ps, PROC_VMM,
 		    IMSG_VMDOP_DEV_LAUNCH_RESPONSE, peer_id, -1, &vdl,
 		    sizeof(vdl));
@@ -1079,6 +1103,7 @@ viofs_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 {
 	struct privsep			*ps = p->p_ps;
 	struct dev_launch_pending	*pend;
+	struct vmop_dev_launch		 vdl;
 	uint32_t			 peer_id, type;
 
 	peer_id = imsg_get_id(imsg);
@@ -1089,9 +1114,11 @@ viofs_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		unsigned int	npend = 0;
 		int		dup = 0;
 
-		/* One in-flight launch per vmid; bound the table (anti-DoS). */
+		vmop_dev_launch_read(imsg, &vdl);
+		/* One in-flight request per launch; bound the table. */
 		SLIST_FOREACH(pend, &dev_launch_pending, entry) {
-			if (pend->vmid == peer_id)
+			if (pend->vmid == peer_id &&
+			    pend->vdl.vdl_launchid == vdl.vdl_launchid)
 				dup = 1;
 			npend++;
 		}
@@ -1106,7 +1133,7 @@ viofs_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 			close_fd(imsg_get_fd(imsg));
 			break;
 		}
-		vmop_dev_launch_read(imsg, &pend->vdl);
+		pend->vdl = vdl;
 		pend->vmid = peer_id;
 		pend->sync_fd = imsg_get_fd(imsg);	/* sync_fds[1] */
 		pend->async_fd = -1;
@@ -1118,7 +1145,8 @@ viofs_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		pid_t			dev_pid;
 		int			status = 0;
 
-		pend = dev_launch_find(peer_id);
+		vmop_dev_launch_read(imsg, &vdl);
+		pend = dev_launch_find(peer_id, vdl.vdl_launchid);
 		if (pend == NULL) {
 			log_warnx("%s: async fd for unknown launch vmid %u",
 			    __func__, peer_id);
@@ -1149,7 +1177,8 @@ viofs_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		break;
 	}
 	case IMSG_VMDOP_DEV_REAP_REQUEST:
-		parent_dev_reap_vmid(peer_id);
+		vmop_dev_launch_read(imsg, &vdl);
+		parent_dev_reap_vmid(peer_id, vdl.vdl_launchid);
 		break;
 	case IMSG_VMDOP_CONFIG:
 		/* Broadcast at config load to every proc; consume (unused). */
@@ -1713,6 +1742,30 @@ vm_getbyvmid(uint32_t vmid)
 	return (NULL);
 }
 
+/* A VM id names a configuration; a launch id names one execution of it. */
+struct vmd_vm *
+vm_getbylaunchid(uint32_t vmid, uint64_t launchid)
+{
+	struct vmd_vm	*vm;
+
+	if (launchid == 0 || (vm = vm_getbyvmid(vmid)) == NULL ||
+	    vm->vm_params.vmc_launchid != launchid)
+		return (NULL);
+	return (vm);
+}
+
+int
+vm_newlaunch(struct vmd_vm *vm)
+{
+	/* Refuse exhaustion instead of making an old message current again. */
+	if (env->vmd_launchid == UINT64_MAX) {
+		errno = EOVERFLOW;
+		return (-1);
+	}
+	vm->vm_params.vmc_launchid = ++env->vmd_launchid;
+	return (0);
+}
+
 struct vmd_vm *
 vm_getbyname(const char *name)
 {
@@ -1755,6 +1808,7 @@ vm_stop(struct vmd_vm *vm, int keeptty, const char *caller)
 	    vm->vm_vmid, keeptty ? ", keeping tty open" : "");
 
 	vm->vm_state &= ~(VM_STATE_RUNNING | VM_STATE_SHUTDOWN);
+	vm->vm_params.vmc_launchid = 0;
 	/* Command-line CPU counts override one boot, not vm.conf. */
 	vm->vm_params.vmc_ncpus = vm->vm_ncpus_config;
 
@@ -1950,6 +2004,8 @@ vm_register(struct privsep *ps, struct vmop_create_params *vmc,
 		goto fail;
 
 	memcpy(&vm->vm_params, vmc, sizeof(vm->vm_params));
+	/* Only the parent allocates launch identities, never control clients. */
+	vm->vm_params.vmc_launchid = 0;
 	vmc = &vm->vm_params;
 	vm->vm_ncpus_config = vmc->vmc_ncpus;
 	vm->vm_pid = -1;

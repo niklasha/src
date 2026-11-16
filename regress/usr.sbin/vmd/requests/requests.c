@@ -131,6 +131,7 @@ main(void)
 	vm.vm_vmid = 1;
 	vm.vm_peerid = 41;
 	vm.vm_state = VM_STATE_RUNNING;
+	assert(vm_newlaunch(&vm) == 0);
 	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
 	assert(imsgbuf_init(&tx, pair[0]) == 0);
 	assert(imsgbuf_init(&rx, pair[1]) == 0);
@@ -140,6 +141,7 @@ main(void)
 	assert(destination == PROC_VMM && peer == 73);
 	memset(&result, 0, sizeof(result));
 	result.vmr_id = vm.vm_vmid;
+	result.vmr_launchid = vm.vm_params.vmc_launchid;
 	result.vmr_result = EIO;
 	dispatch(&tx, &rx, IMSG_VMDOP_PAUSE_VM_RESPONSE,
 	    &result, sizeof(result), 0);
@@ -171,6 +173,7 @@ main(void)
 	assert(vmm_pause(&vm, IMSG_VMDOP_UNPAUSE_VM, 114, 0, &vid) == -1);
 	assert(errno == EBUSY && vm.vm_pause_peerid == 113);
 	result.vmr_id = 999; /* spoofed VM identity */
+	result.vmr_launchid = UINT64_MAX;
 	result.vmr_result = 0;
 	replies = 0;
 	dispatch(&tx, &rx, IMSG_VMDOP_UNPAUSE_VM_RESPONSE,
@@ -181,6 +184,7 @@ main(void)
 	    &result, sizeof(result), 2);
 	assert(replies == 1 && destination == PROC_PARENT && peer == 113);
 	assert(reply.vmr_id == vm.vm_vmid && vm.vm_pause_response == 0);
+	assert(reply.vmr_launchid == vm.vm_params.vmc_launchid);
 	dispatch(&tx, &rx, IMSG_VMDOP_PAUSE_VM_RESPONSE,
 	    &result, sizeof(result), 2);
 	assert(replies == 1); /* a duplicate/unsolicited response is ignored */

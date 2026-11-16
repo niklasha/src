@@ -232,6 +232,7 @@ priv_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		vmop_addr_req_read(imsg, &vareq);
 
 		varesult.var_vmid = vareq.var_vmid;
+		varesult.var_launchid = vareq.var_launchid;
 		varesult.var_nic_idx = vareq.var_nic_idx;
 
 		ifd = imsg_get_fd(imsg);
