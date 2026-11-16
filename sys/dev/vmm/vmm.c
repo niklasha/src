@@ -674,6 +674,14 @@ vm_create_check_mem_ranges(struct vm_create_params *vcp)
 	for (i = 0; i < vcp->vcp_nmemranges; i++) {
 		vmr = &vcp->vcp_memranges[i];
 
+		/* Reject unknown range types before allocating any backing. */
+		if (vmr->vmr_type != VM_MEM_RAM &&
+		    vmr->vmr_type != VM_MEM_RESERVED &&
+		    vmr->vmr_type != VM_MEM_MMIO) {
+			DPRINTF("memory range %zu has an invalid type\n", i);
+			return (0);
+		}
+
 		/* Only page-aligned addresses and sizes are permitted */
 		if ((vmr->vmr_gpa & PAGE_MASK) || (vmr->vmr_va & PAGE_MASK) ||
 		    (vmr->vmr_size & PAGE_MASK) || vmr->vmr_size == 0) {
