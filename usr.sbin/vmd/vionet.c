@@ -767,9 +767,9 @@ vionet_tx(struct virtio_dev *dev)
 {
 	uint16_t idx, hdr_idx;
 	size_t chain_len, iov_cnt;
-	ssize_t dhcpsz = 0, sz;
+	ssize_t dhcpsz, sz;
 	int notify = 0;
-	char *vr = NULL, *dhcppkt = NULL;
+	char *vr = NULL, *dhcppkt;
 	struct vionet_dev *vionet = &dev->vionet;
 	struct vring_desc *desc, *table;
 	struct vring_avail *avail;
@@ -806,6 +806,9 @@ vionet_tx(struct virtio_dev *dev)
 	used = vq_info->q_used_hva;
 
 	while (idx != avail->idx) {
+		dhcppkt = NULL;
+		dhcpsz = 0;
+
 		/*
 		 * Read barrier: avail->idx has been observed; make sure the
 		 * ring slot and the descriptor the driver published before
