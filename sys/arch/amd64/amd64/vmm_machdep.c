@@ -166,6 +166,8 @@ int vmm_update_pvclock(struct vcpu *, int);
 int vmm_pvclock_hpa(struct vcpu *, paddr_t, paddr_t *, int);
 enum vmm_action vmm_pv_wall_clock(struct vcpu *, paddr_t);
 int vmm_pat_is_valid(uint64_t);
+static uint64_t vmm_xcr0_mask(void);
+static int vmm_xcr0_valid(uint64_t, uint64_t);
 
 #ifdef MULTIPROCESSOR
 static int vmx_remote_vmclear(struct cpu_info*, struct vcpu *);
@@ -614,6 +616,13 @@ vm_rwregs(struct vm *vm, struct vm_rwregs_params *vrwp, int dir)
 
 	if (vcpu == NULL) {
 		ret = ENOENT;
+		goto out;
+	}
+
+	/* RESETCPU supplies the reset XCR0; WRITEREGS must supply a valid one. */
+	if (dir && xsave_mask && (vrwp->vrwp_mask & VM_RWREGS_CRS) &&
+	    !vmm_xcr0_valid(vrs->vrs_crs[VCPU_REGS_XCR0], vmm_xcr0_mask())) {
+		ret = EINVAL;
 		goto out;
 	}
 
@@ -6322,6 +6331,37 @@ svm_handle_xsetbv(struct vcpu *vcpu)
 	return (vmm_handle_xsetbv(vcpu, &vmcb->v_rax));
 }
 
+static int
+vmm_xcr0_valid(uint64_t val, uint64_t mask)
+{
+	if (val & ~mask)
+		return (0);
+
+	/* XSETBV requires x87 and these dependent component groups. */
+	if ((val & XFEATURE_X87) == 0 ||
+	    ((val & XFEATURE_AVX) && (val & XFEATURE_SSE) == 0) ||
+	    ((val & XFEATURE_AVX512) &&
+	    ((val & XFEATURE_AVX512) != XFEATURE_AVX512 ||
+	    (val & (XFEATURE_SSE | XFEATURE_AVX)) !=
+	    (XFEATURE_SSE | XFEATURE_AVX))) ||
+	    ((val & XFEATURE_MPX) && (val & XFEATURE_MPX) != XFEATURE_MPX) ||
+	    ((val & XFEATURE_AMX) && (val & XFEATURE_AMX) != XFEATURE_AMX))
+		return (0);
+
+	return (1);
+}
+
+static uint64_t
+vmm_xcr0_mask(void)
+{
+	uint64_t mask = xsave_mask & XFEATURE_XCR0_MASK;
+
+	/* PKRU is saved separately from the host XSAVE area. */
+	if (vmm_softc->sc_md.pkru_enabled)
+		mask |= XFEATURE_PKRU;
+	return (mask);
+}
+
 /*
  * vmm_handle_xsetbv
  *
@@ -6339,7 +6379,7 @@ svm_handle_xsetbv(struct vcpu *vcpu)
 enum vmm_action
 vmm_handle_xsetbv(struct vcpu *vcpu, uint64_t *rax)
 {
-	uint64_t *rdx, *rcx, val, mask = xsave_mask & XFEATURE_XCR0_MASK;
+	uint64_t *rdx, *rcx, val;
 
 	rcx = &vcpu->vc_gueststate.vg_rcx;
 	rdx = &vcpu->vc_gueststate.vg_rdx;
@@ -6350,43 +6390,9 @@ vmm_handle_xsetbv(struct vcpu *vcpu, uint64_t *rax)
 		return (VMM_ACTION_INJECT);
 	}
 
-	if (*rcx != 0) {
-		DPRINTF("%s: guest specified invalid xcr register number "
-		    "%lld\n", __func__, *rcx);
-		vmm_inject_gp(vcpu);
-		return (VMM_ACTION_INJECT);
-	}
-
-	/* If we're exposing PKRU features, allow guests to set PKRU in xcr0. */
-	if (vmm_softc->sc_md.pkru_enabled)
-		mask |= XFEATURE_PKRU;
-
-	val = *rax + (*rdx << 32);
-	if (val & ~mask) {
-		DPRINTF("%s: guest specified xcr0 outside xsave_mask %lld\n",
-		    __func__, val);
-		vmm_inject_gp(vcpu);
-		return (VMM_ACTION_INJECT);
-	}
-
-	/*
-	 * Refuse what XSETBV itself refuses with #GP: x87 state must be
-	 * enabled, AVX state needs SSE state, the AVX-512 components are
-	 * enabled all together and only with SSE and AVX state, and the
-	 * MPX and AMX components only in pairs.  Storing such a value
-	 * would make vmm_fpurestore() fail to load it, which stops the
-	 * vcpu instead of raising #GP in the guest.
-	 */
-	if ((val & XFEATURE_X87) == 0 ||
-	    ((val & XFEATURE_AVX) && (val & XFEATURE_SSE) == 0) ||
-	    ((val & XFEATURE_AVX512) &&
-	    ((val & XFEATURE_AVX512) != XFEATURE_AVX512 ||
-	    (val & (XFEATURE_SSE | XFEATURE_AVX)) !=
-	    (XFEATURE_SSE | XFEATURE_AVX))) ||
-	    ((val & XFEATURE_MPX) && (val & XFEATURE_MPX) != XFEATURE_MPX) ||
-	    ((val & XFEATURE_AMX) && (val & XFEATURE_AMX) != XFEATURE_AMX)) {
-		DPRINTF("%s: guest specified invalid xcr0 0x%llx\n",
-		    __func__, val);
+	val = ((uint64_t)(uint32_t)*rdx << 32) | (uint32_t)*rax;
+	if ((uint32_t)*rcx != 0 || !vmm_xcr0_valid(val, vmm_xcr0_mask())) {
+		DPRINTF("%s: guest specified invalid XSETBV operands\n", __func__);
 		vmm_inject_gp(vcpu);
 		return (VMM_ACTION_INJECT);
 	}
