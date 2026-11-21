@@ -366,8 +366,9 @@ virtio_update_qa(struct virtio_dev *dev)
 static int
 viornd_notifyq(struct virtio_dev *dev, uint16_t idx)
 {
-	size_t off, sz;
+	size_t ndesc, off, sz;
 	int ret = 0;
+	uint32_t len;
 	uint16_t dxx, flags, next, pending, uidx;
 	char *vr, *rnd_data;
 	struct vring_desc *desc = NULL, *table;
@@ -404,7 +405,12 @@ viornd_notifyq(struct virtio_dev *dev, uint16_t idx)
 		goto reset;
 	}
 
-	while (vq_info->last_avail != avail->idx) {
+	/*
+	 * Handle what was pending when the guest notified us.  If it
+	 * announces more while we work it has to notify again; otherwise
+	 * one vCPU could keep another one in here for ever.
+	 */
+	for (; pending > 0; pending--) {
 		/*
 		 * Read barrier after observing avail->idx, as in the device
 		 * processes.
@@ -416,19 +422,27 @@ viornd_notifyq(struct virtio_dev *dev, uint16_t idx)
 			goto reset;
 		}
 
+		/*
+		 * The chain was valid when it was checked, but the guest can
+		 * still rewrite it.  So while walking it, keep every index
+		 * inside the table, visit no more descriptors than the table
+		 * has and read each length only once.
+		 */
 		sz = 0;
 		desc = &table[dxx];
-		for (;;) {
+		for (ndesc = 0; ; ndesc++) {
 			flags = le16toh(desc->flags);
-			if (!DESC_WRITABLE(desc) || desc->len > MAXPHYS - sz) {
+			len = desc->len;
+			if (ndesc >= vq_info->qs || !DESC_WRITABLE(desc) ||
+			    len > MAXPHYS - sz) {
 				log_warnx("%s: invalid descriptor", __func__);
 				goto reset;
 			}
-			sz += desc->len;
+			sz += len;
 			if ((flags & VRING_DESC_F_NEXT) == 0)
 				break;
 			next = le16toh(desc->next);
-			desc = &table[next];
+			desc = &table[next & vq_info->mask];
 		}
 
 		rnd_data = malloc(sz == 0 ? 1 : sz);
@@ -438,19 +452,27 @@ viornd_notifyq(struct virtio_dev *dev, uint16_t idx)
 
 		off = 0;
 		desc = &table[dxx];
-		for (;;) {
+		for (ndesc = 0; ; ndesc++) {
 			flags = le16toh(desc->flags);
-			if (write_mem(desc->addr, rnd_data + off, desc->len)) {
+			len = desc->len;
+			/* Hand out no more than was counted above. */
+			if (ndesc >= vq_info->qs || len > sz - off) {
+				log_warnx("%s: descriptor chain changed",
+				    __func__);
+				free(rnd_data);
+				goto reset;
+			}
+			if (write_mem(desc->addr, rnd_data + off, len)) {
 				log_warnx("viornd: can't write random data @ 0x%llx",
 				    desc->addr);
 				free(rnd_data);
 				goto reset;
 			}
-			off += desc->len;
+			off += len;
 			if ((flags & VRING_DESC_F_NEXT) == 0)
 				break;
 			next = le16toh(desc->next);
-			desc = &table[next];
+			desc = &table[next & vq_info->mask];
 		}
 		free(rnd_data);
 
