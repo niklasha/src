@@ -1804,6 +1804,7 @@ emulate_mov(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 		    "0x%llx", __func__, opsz, str_reg(insn->insn_reg),
 		    exit->vrs.vrs_gprs[insn->insn_reg]);
 
+		data = 0;
 		ret = mmio_fn(vcpu_id, MMIO_DIR_READ, gpa, opsz, &data);
 		if (!ret) {
 			reg = opsz == 1 ? reg : insn->insn_reg;
