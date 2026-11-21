@@ -2,7 +2,7 @@
 
 .if ${MACHINE} == "amd64"
 SUBDIR =
-SUBDIR += agentx config dhcp diskfmt vionet vioscsi
+SUBDIR += agentx config dhcp diskfmt vionet viornd vioscsi
 
 .elif make(regress) || make(all)
 ${.TARGETS}:
