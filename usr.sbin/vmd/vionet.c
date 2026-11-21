@@ -779,11 +779,12 @@ vionet_tx(struct virtio_dev *dev)
 	struct vring_avail *avail;
 	struct vring_used *used;
 	struct virtio_vq_info *vq_info;
-	struct ether_header *eh;
+	struct ether_header eh;
 	struct iovec *iov;
 	struct packet pkt;
 	struct virtio_net_hdr *vhp;
 	struct tun_hdr th;
+	uint8_t hdrbuf[sizeof(struct tun_hdr) + ETHER_HDR_LEN];
 	uint8_t status = 0;
 
 	status = dev->status & VIRTIO_CONFIG_DEVICE_STATUS_DRIVER_OK;
@@ -908,12 +909,16 @@ vionet_tx(struct virtio_dev *dev)
 				    __func__);
 				goto drop;
 			}
-			eh = (struct ether_header *)iov->iov_base;
-			if (memcmp(eh->ether_shost, vionet->mac,
-			    sizeof(eh->ether_shost)) != 0) {
+			/*
+			 * The guest can change its buffer at any time, so
+			 * check a copy of the header and send that copy.
+			 */
+			memcpy(&eh, iov->iov_base, ETHER_HDR_LEN);
+			if (memcmp(eh.ether_shost, vionet->mac,
+			    sizeof(eh.ether_shost)) != 0) {
 				log_warnx("%s: bad source address %s",
 				    __func__, ether_ntoa((struct ether_addr *)
-					eh->ether_shost));
+					eh.ether_shost));
 				goto drop;
 			}
 		}
@@ -935,6 +940,22 @@ vionet_tx(struct virtio_dev *dev)
 
 		iov_tx[0].iov_base = &th;
 		iov_tx[0].iov_len = sizeof(th);
+
+		/*
+		 * With a locked lladdr, send the checked copy of the
+		 * Ethernet header in place of the guest's first bytes.  The
+		 * copy follows the tun header in one buffer, so iov_cnt does
+		 * not change; the first guest iovec may become empty.
+		 */
+		if (vionet->lockedmac) {
+			memcpy(hdrbuf, &th, sizeof(th));
+			memcpy(hdrbuf + sizeof(th), &eh, ETHER_HDR_LEN);
+			iov_tx[0].iov_base = hdrbuf;
+			iov_tx[0].iov_len = sizeof(hdrbuf);
+			iov = &iov_tx[1];
+			iov->iov_base = (char *)iov->iov_base + ETHER_HDR_LEN;
+			iov->iov_len -= ETHER_HDR_LEN;
+		}
 
 		/* Write our packet to the tap(4). */
 		sz = writev(vionet->data_fd, iov_tx, iov_cnt);

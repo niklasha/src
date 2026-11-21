@@ -11,7 +11,8 @@ LDFLAGS+= -Wl,--wrap=write,--wrap=writev,--wrap=free
 reply.o: ${VMD}/vionet.c
 
 .for case in consecutive small lockedmac eagain error short reset \
-    badhead badnext loop indirect
+    badhead badnext loop indirect lockedmac-short rewrite rewrite-split \
+    rewrite-exact rewrite-behind
 REGRESS_TARGETS+= run-${case}
 run-${case}: ${PROG}
 	./${PROG} ${case}
