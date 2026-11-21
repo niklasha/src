@@ -45,7 +45,7 @@ dhcp_request(struct virtio_dev *dev, char *buf, size_t buflen, char **obuf)
 {
 	struct vionet_dev	*vionet = NULL;
 	unsigned char		*respbuf = NULL, *op, *oe, dhcptype = 0;
-	unsigned char		*opts = NULL;
+	unsigned char		*opts = NULL, optlen;
 	ssize_t			 offset, optslen, respbuflen = 0;
 	struct packet_ctx	 pc;
 	struct dhcp_packet	 req, resp;
@@ -117,16 +117,23 @@ dhcp_request(struct virtio_dev *dev, char *buf, size_t buflen, char **obuf)
 					op++;
 					continue;
 				}
-				if (oe - op < 2 || oe - op < 2 + op[1])
+				if (oe - op < 2)
+					break;
+				/*
+				 * The frame is guest memory and can change
+				 * under us: use one copy of the length.
+				 */
+				optlen = op[1];
+				if (oe - op < 2 + optlen)
 					break;
 				if (op[0] == DHO_DHCP_MESSAGE_TYPE &&
-				    op[1] == 1)
+				    optlen == 1)
 					dhcptype = op[2];
 				else if (op[0] == DHO_DHCP_REQUESTED_ADDRESS &&
-				    op[1] == sizeof(requested_addr))
+				    optlen == sizeof(requested_addr))
 					memcpy(&requested_addr, &op[2],
 					    sizeof(requested_addr));
-				op += 2 + op[1];
+				op += 2 + optlen;
 			}
 		}
 	}
