@@ -1400,7 +1400,7 @@ vioscsi_handle_read_10(struct virtio_dev *dev,
 	int ret = 0;
 	struct virtio_scsi_res_hdr resp;
 	const uint8_t *read_buf;
-	uint32_t read_lba;
+	uint32_t read_lba, desc_len;
 	uint16_t read_10_len;
 	off_t chunk_offset;
 	struct ioinfo *info;
@@ -1515,18 +1515,23 @@ vioscsi_handle_read_10(struct virtio_dev *dev,
 		    __func__, acct->resp_desc->addr, acct->resp_desc->len,
 		    acct->resp_idx, acct->req_idx, acct->idx);
 
-		if (acct->resp_desc->len == 0) {
+		/*
+		 * The descriptor is guest memory and can change under us:
+		 * use one copy of its length.
+		 */
+		desc_len = acct->resp_desc->len;
+		if (desc_len == 0) {
 			log_warnx("%s: zero-length read_buf descriptor", __func__);
 			goto free_read_10;
 		}
 
 		/* Check we don't read beyond read_buf boundaries. */
-		if (acct->resp_desc->len > info->len - chunk_offset) {
+		if (desc_len > info->len - chunk_offset) {
 			log_warnx("%s: descriptor length beyond read_buf len",
 			    __func__);
 			chunk_len = info->len - chunk_offset;
 		} else
-			chunk_len = acct->resp_desc->len;
+			chunk_len = desc_len;
 
 		if (chunk_len == 0 && chunk_offset < info->len) {
 			log_warnx("%s: zero-length read_buf descriptor", __func__);
