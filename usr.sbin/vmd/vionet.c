@@ -371,12 +371,27 @@ vionet_rx(struct virtio_dev *dev, int fd)
 	int notify = 0;
 	ssize_t sz;
 	uint8_t status = 0;
+	static int not_ready = 0;	/* Warned about it. rx thread only. */
 
 	status = dev->status & VIRTIO_CONFIG_DEVICE_STATUS_DRIVER_OK;
 	if (status != VIRTIO_CONFIG_DEVICE_STATUS_DRIVER_OK) {
-		log_warnx("%s: driver not ready", __func__);
+		/*
+		 * We run whenever the tap or the inject pipe is readable,
+		 * so returning 0 would leave the packet there and spin.
+		 * Nothing is wrong with the device, so unlike for a
+		 * disabled queue below, don't request a reset: stop
+		 * watching both until the driver sets DRIVER_OK (see
+		 * vionet_cfg_write()) or kicks the rx queue again, and
+		 * warn once until it is ready.
+		 */
+		if (!not_ready)
+			log_warnx("%s: driver not ready", __func__);
+		not_ready = 1;
+		event_del(&ev_tap);
+		event_del(&ev_inject);
 		return (0);
 	}
+	not_ready = 0;
 
 	vq_info = &dev->vq[RXQ];
 	if (!vq_info->vq_enabled) {
@@ -1260,7 +1275,7 @@ vionet_cfg_write(struct virtio_dev *dev, struct viodev_msg *msg)
 	uint32_t data = msg->data;
 	uint16_t reg = msg->reg & 0xFF;
 	uint8_t sz = msg->io_sz;
-	int pausing = 0;
+	int pausing = 0, ready = 0;
 
 	DPRINTF("%s: write reg=%d data=0x%x", __func__, msg->reg, data);
 
@@ -1326,6 +1341,9 @@ vionet_cfg_write(struct virtio_dev *dev, struct viodev_msg *msg)
 			    "status register (sz=%u)", __func__, sz);
 			break;
 		}
+		if (!(dev->status & VIRTIO_CONFIG_DEVICE_STATUS_DRIVER_OK) &&
+		    (data & VIRTIO_CONFIG_DEVICE_STATUS_DRIVER_OK))
+			ready = 1;
 		dev->status = data;
 		if (dev->status == 0) {
 			/* vionet has special handling being multi-threaded. */
@@ -1473,6 +1491,15 @@ vionet_cfg_write(struct virtio_dev *dev, struct viodev_msg *msg)
 		vionet_deassert_pic_irq(dev);
 		vm_pipe_send(&pipe_rx, VIRTIO_THREAD_PAUSE);
 		vm_pipe_send(&pipe_tx, VIRTIO_THREAD_PAUSE);
+	}
+
+	if (ready && rx_enabled) {
+		/*
+		 * vionet_rx() stops watching the tap and the inject pipe
+		 * while DRIVER_OK is not set. If the driver kicked the rx
+		 * queue before it set DRIVER_OK, watch them again.
+		 */
+		vm_pipe_send(&pipe_rx, VIRTIO_THREAD_START);
 	}
 }
 
