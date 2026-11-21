@@ -382,6 +382,8 @@ struct vmd_vm {
 #define VM_STATE_SHUTDOWN	0x04
 #define VM_STATE_PAUSED		0x10
 #define VM_STATE_WAITING	0x20
+/* When set, vmm no longer reads the VM's channel (PROC_VMM only) */
+#define VM_STATE_REJECTED	0x40
 
 	/* For rate-limiting */
 	struct timeval		 vm_start_tv;
@@ -564,7 +566,7 @@ void	 vmm(struct privsep *, struct privsep_proc *);
 void	 vmm_shutdown(void);
 int	 vmm_pause(struct vmd_vm *, uint32_t, uint32_t, pid_t,
 	    struct vmop_id *);
-void	 vmm_pause_reply(struct vmd_vm *, struct imsg *);
+int	 vmm_pause_reply(struct vmd_vm *, struct imsg *);
 void	 vmm_pause_done(struct vmd_vm *, int);
 int	 opentap(char *);
 int	 fd_hasdata(int);

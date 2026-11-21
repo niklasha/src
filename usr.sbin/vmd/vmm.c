@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <imsg.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,8 @@ int	vmm_start_vm(struct imsg *, uint32_t *, pid_t *);
 int	vmm_dispatch_parent(int, struct privsep_proc *, struct imsg *);
 void	vmm_run(struct privsep *, struct privsep_proc *, void *);
 void	vmm_dispatch_vm(int, short, void *);
+static void vmm_reject_vm(struct vmd_vm *, const char *, ...)
+	    __attribute__((__format__ (printf, 2, 3)));
 void	vmm_vm_timeout(int, short, void *);
 int	terminate_vm(struct vmd_vm *);
 int	get_info_vm(struct privsep *, struct imsg *);
@@ -486,9 +489,26 @@ vmm_dispatch_vm(int fd, short event, void *arg)
 	int			 n;
 	uint32_t		 type;
 
+	/* A later imsg_compose_event() re-arms what vmm_reject_vm() ended. */
+	if (vm->vm_state & VM_STATE_REJECTED) {
+		event_del(&iev->ev);
+		return;
+	}
+
 	if (event & EV_READ) {
-		if ((n = imsgbuf_read(ibuf)) == -1)
-			fatal("%s: imsgbuf_read", __func__);
+		if ((n = imsgbuf_read(ibuf)) == -1) {
+			/*
+			 * ERANGE is an imsg header with a length out of
+			 * bounds, EPERM a descriptor the kernel would not
+			 * pass on: both are what the VM sent.  Any other
+			 * error is not the VM's doing.
+			 */
+			if (errno != ERANGE && errno != EPERM)
+				fatal("%s: imsgbuf_read", __func__);
+			vmm_reject_vm(vm, "cannot read imsg: %s",
+			    strerror(errno));
+			return;
+		}
 		if (n == 0) {
 			/* This pipe is dead, so remove the event handler */
 			event_del(&iev->ev);
@@ -508,8 +528,11 @@ vmm_dispatch_vm(int fd, short event, void *arg)
 	}
 
 	for (;;) {
-		if ((n = imsgbuf_get(ibuf, &imsg)) == -1)
-			fatal("%s: imsgbuf_get", __func__);
+		if ((n = imsgbuf_get(ibuf, &imsg)) == -1) {
+			vmm_reject_vm(vm, "cannot parse imsg: %s",
+			    strerror(errno));
+			return;
+		}
 		if (n == 0)
 			break;
 
@@ -523,16 +546,46 @@ vmm_dispatch_vm(int fd, short event, void *arg)
 			break;
 		case IMSG_VMDOP_PAUSE_VM_RESPONSE:
 		case IMSG_VMDOP_UNPAUSE_VM_RESPONSE:
-			vmm_pause_reply(vm, &imsg);
+			if (vmm_pause_reply(vm, &imsg) == -1)
+				goto reject;
 			break;
 
 		default:
-			fatalx("%s: got invalid imsg %d from %s", __func__,
-			    type, vm->vm_params.vmc_name);
+			goto reject;
 		}
 		imsg_free(&imsg);
 	}
 	imsg_event_add(iev);
+	return;
+
+ reject:
+	vmm_reject_vm(vm, "invalid imsg %u with %zu bytes", type,
+	    imsg_get_len(&imsg));
+	imsg_free(&imsg);
+}
+
+/*
+ * The VM process sent what vmm cannot use.  That is the VM's failure, not
+ * vmm's: log it, stop reading the channel, answer a pending pause request
+ * and terminate the VM as a forced stop does.  vmm_sighdlr() then reports
+ * its exit to the parent and removes it, as for any other exit.
+ */
+static void
+vmm_reject_vm(struct vmd_vm *vm, const char *fmt, ...)
+{
+	char	 why[128];
+	va_list	 ap;
+
+	va_start(ap, fmt);
+	(void)vsnprintf(why, sizeof(why), fmt, ap);
+	va_end(ap);
+	log_warnx("vm %s (id %u): %s, terminating it",
+	    vm->vm_params.vmc_name, vm->vm_vmid, why);
+
+	vm->vm_state |= VM_STATE_REJECTED | VM_STATE_SHUTDOWN;
+	event_del(&vm->vm_iev.ev);
+	vmm_pause_done(vm, EIO);
+	(void)terminate_vm(vm);
 }
 
 /*
@@ -565,16 +618,19 @@ vmm_pause(struct vmd_vm *vm, uint32_t type, uint32_t peerid, pid_t pid,
 	return (0);
 }
 
-void
+/* Returns -1 if the expected reply is malformed; others are ignored. */
+int
 vmm_pause_reply(struct vmd_vm *vm, struct imsg *imsg)
 {
 	struct vmop_result vmr;
 
 	if (vm->vm_pause_response == 0 ||
 	    imsg_get_type(imsg) != vm->vm_pause_response)
-		return;
-	vmop_result_read(imsg, &vmr);
+		return (0);
+	if (imsg_get_data(imsg, &vmr, sizeof(vmr)) == -1)
+		return (-1);
 	vmm_pause_done(vm, vmr.vmr_result);
+	return (0);
 }
 
 /* Also complete pending requests when their VM exits or is reset. */
