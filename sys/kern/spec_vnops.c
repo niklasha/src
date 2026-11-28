@@ -53,6 +53,7 @@
 #define v_lastr v_specinfo->si_lastr
 
 int	spec_open_clone(struct vop_open_args *);
+int	lf_specadvlock(struct specinfo **, caddr_t, int, struct flock *, int);
 
 struct vnodechain speclisth[SPECHSZ];
 
@@ -662,8 +663,8 @@ spec_advlock(void *v)
 	struct vop_advlock_args *ap = v;
 	struct vnode *vp = ap->a_vp;
 
-	return (lf_advlock(&vp->v_speclockf, (off_t)0, ap->a_id,
-		ap->a_op, ap->a_fl, ap->a_flags));
+	return (lf_specadvlock(&vp->v_specinfo, ap->a_id, ap->a_op,
+	    ap->a_fl, ap->a_flags));
 }
 
 /*
