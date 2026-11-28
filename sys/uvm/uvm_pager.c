@@ -721,7 +721,7 @@ uvm_swap_dropcluster(struct vm_page **pgs, int npages, int error, vaddr_t kva)
 				    pg->offset >> PAGE_SHIFT, 0);
 			else
 				pg->uanon->an_swslot = 0;
-		} else {
+		} else if (pg->uobject != NULL || !anon_disposed) {
 			/*
 			 * The page has been successfully written to swap.
 			 * Release it now: mark it PG_RELEASED and let
