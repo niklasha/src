@@ -150,8 +150,9 @@ int vmx_advance_rip(struct vcpu *);
 int svm_advance_rip(struct vcpu *);
 
 int vmm_gpa_is_valid(struct vcpu *vcpu, paddr_t gpa, size_t obj_size);
-enum vmm_action vmm_init_pvclock(struct vcpu *, paddr_t);
-int vmm_update_pvclock(struct vcpu *);
+enum vmm_action vmm_init_pvclock(struct vcpu *, paddr_t, int);
+int vmm_update_pvclock(struct vcpu *, int);
+int vmm_pvclock_hpa(struct vcpu *, paddr_t, paddr_t *, int);
 enum vmm_action vmm_pv_wall_clock(struct vcpu *, paddr_t);
 int vmm_pat_is_valid(uint64_t);
 
@@ -567,7 +568,7 @@ vm_rwvmparams(struct vm *vm, struct vm_rwvmparams_params *vpp, int dir)
 		if (vpp->vpp_mask & VM_RWVMPARAMS_PVCLOCK_VERSION)
 			vcpu->vc_pvclock_version = vpp->vpp_pvclock_version;
 		if (vpp->vpp_mask & VM_RWVMPARAMS_PVCLOCK_SYSTEM_GPA) {
-			vmm_init_pvclock(vcpu, vpp->vpp_pvclock_system_gpa);
+			vmm_init_pvclock(vcpu, vpp->vpp_pvclock_system_gpa, 0);
 		}
 	}
 out:
@@ -3911,7 +3912,7 @@ vcpu_run_vmx(struct vcpu *vcpu, struct vm_run_params *vrp)
 		KASSERT(pa == vcpu->vc_control_pa);
 #endif /* VMM_DEBUG */
 
-		(void)vmm_update_pvclock(vcpu);
+		(void)vmm_update_pvclock(vcpu, 1);
 
 		if (ci != curcpu()) {
 			ci = curcpu();
@@ -6383,7 +6384,7 @@ vmx_handle_wrmsr(struct vcpu *vcpu)
 		break;
 	case KVM_MSR_SYSTEM_TIME:
 		action = vmm_init_pvclock(vcpu,
-		    (*rax & 0xFFFFFFFFULL) | (*rdx  << 32));
+		    (*rax & 0xFFFFFFFFULL) | (*rdx  << 32), 1);
 		break;
 	case KVM_MSR_WALL_CLOCK:
 		action = vmm_pv_wall_clock(vcpu,
@@ -6446,7 +6447,7 @@ svm_handle_msr(struct vcpu *vcpu)
 			break;
 		case KVM_MSR_SYSTEM_TIME:
 			action = vmm_init_pvclock(vcpu,
-			    (*rax & 0xFFFFFFFFULL) | (*rdx  << 32));
+			    (*rax & 0xFFFFFFFFULL) | (*rdx  << 32), 1);
 			break;
 		case KVM_MSR_WALL_CLOCK:
 			action = vmm_pv_wall_clock(vcpu,
@@ -7090,7 +7091,7 @@ vcpu_run_svm(struct vcpu *vcpu, struct vm_run_params *vrp)
 	for (;;) {
 		action = VMM_ACTION_ADVANCE;
 
-		(void)vmm_update_pvclock(vcpu);
+		(void)vmm_update_pvclock(vcpu, 1);
 
 		if (ci != curcpu()) {
 			/*
@@ -7432,8 +7433,45 @@ vmm_gpa_is_valid(struct vcpu *vcpu, paddr_t gpa, size_t obj_size)
 	return 0;
 }
 
+/*
+ * vmm_pvclock_hpa
+ *
+ * Host physical address of the guest page that holds a pvclock structure.
+ * The page need not be in the nested page tables at this moment: the guest
+ * may not have touched it yet, or it may have been unmapped since.  With
+ * 'fault' set it is then faulted in, as a nested page fault would do.  That
+ * may sleep and move us to another cpu, so on VMX the VMCS is reloaded
+ * afterwards, as in vmx_fault_page().  Only the vcpu run loop and its exit
+ * handlers (vc_lock held, the vcpu's VMCS current) may pass 'fault'.
+ *
+ * Return values:
+ *  0: *hpa is the host physical address of gpa
+ *  EFAULT: gpa is not mapped in the nested page tables (and was not faulted in)
+ *  other: faulting the page in or reloading the VMCS failed
+ */
+int
+vmm_pvclock_hpa(struct vcpu *vcpu, paddr_t gpa, paddr_t *hpa, int fault)
+{
+	struct vm *vm = vcpu->vc_parent;
+	int error;
+
+	if (pmap_extract(vm->vm_pmap, gpa, hpa))
+		return (0);
+	if (!fault)
+		return (EFAULT);
+
+	vcpu->vc_last_pcpu = curcpu(); /* Backing-page acquisition may sleep. */
+	error = vm_fault_page(vm, trunc_page(gpa));
+	if (vmm_softc->mode == VMM_MODE_EPT && vcpu_reload_vmcs_vmx(vcpu))
+		return (EINVAL);
+	if (error)
+		return (error);
+
+	return (pmap_extract(vm->vm_pmap, gpa, hpa) ? 0 : EFAULT);
+}
+
 enum vmm_action
-vmm_init_pvclock(struct vcpu *vcpu, paddr_t gpa)
+vmm_init_pvclock(struct vcpu *vcpu, paddr_t gpa, int fault)
 {
 	paddr_t pvclock_gpa = gpa & 0xFFFFFFFFFFFFFFF0;
 	if (!vmm_gpa_is_valid(vcpu, pvclock_gpa,
@@ -7457,23 +7495,22 @@ vmm_init_pvclock(struct vcpu *vcpu, paddr_t gpa)
 	else
 		vcpu->vc_pvclock_system_tsc_mul = 0;
 
-	if (vmm_update_pvclock(vcpu) != 0)
+	if (vmm_update_pvclock(vcpu, fault) != 0)
 		return (VMM_ACTION_TERMINATE);
 
 	return (VMM_ACTION_ADVANCE);
 }
 
 int
-vmm_update_pvclock(struct vcpu *vcpu)
+vmm_update_pvclock(struct vcpu *vcpu, int fault)
 {
 	struct pvclock_time_info *pvclock_ti;
 	struct timespec tv;
-	struct vm *vm = vcpu->vc_parent;
 	paddr_t pvclock_hpa, pvclock_gpa;
 
 	if (vcpu->vc_pvclock_system_gpa & PVCLOCK_SYSTEM_TIME_ENABLE) {
 		pvclock_gpa = vcpu->vc_pvclock_system_gpa & 0xFFFFFFFFFFFFFFF0;
-		if (!pmap_extract(vm->vm_pmap, pvclock_gpa, &pvclock_hpa))
+		if (vmm_pvclock_hpa(vcpu, pvclock_gpa, &pvclock_hpa, fault))
 			return (EINVAL);
 		pvclock_ti = (void*) PMAP_DIRECT_MAP(pvclock_hpa);
 
@@ -7501,7 +7538,6 @@ vmm_pv_wall_clock(struct vcpu *vcpu, paddr_t gpa)
 {
 	struct pvclock_wall_clock *pvclock_wc;
 	struct timespec tv;
-	struct vm *vm = vcpu->vc_parent;
 	paddr_t hpa;
 
 	if (!vmm_gpa_is_valid(vcpu, gpa, sizeof(struct pvclock_wall_clock)))
@@ -7511,7 +7547,7 @@ vmm_pv_wall_clock(struct vcpu *vcpu, paddr_t gpa)
 	if ((gpa & PAGE_MASK) + sizeof(struct pvclock_wall_clock) > PAGE_SIZE)
 		goto err;
 
-	if (!pmap_extract(vm->vm_pmap, gpa, &hpa))
+	if (vmm_pvclock_hpa(vcpu, gpa, &hpa, 1))
 		goto err;
 	pvclock_wc = (void*) PMAP_DIRECT_MAP(hpa);
 	pvclock_wc->wc_version |= 0x1;
