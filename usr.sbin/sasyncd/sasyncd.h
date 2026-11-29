@@ -153,6 +153,7 @@ void	net_ctl_update_state(void);
 int	net_init(void);
 void	net_handle_messages(fd_set *);
 int	net_queue(struct syncpeer *, u_int32_t, u_int8_t *, u_int32_t);
+void	net_resync_peers(void);
 void	net_send_messages(fd_set *);
 int	net_set_rfds(fd_set *);
 int	net_set_pending_wfds(fd_set *);

@@ -803,6 +803,25 @@ got_sigalrm(int s)
 	return;
 }
 
+/*
+ * We just became MASTER.  A peer gets a full snapshot of our SADB and SPD
+ * (after a FLUSH with flushmode startup) only when it connects while we are
+ * MASTER; at a carp role change we would merely start forwarding changes,
+ * and a SLAVE never forwards, so whatever differs around a failover would
+ * stay different until those SAs expire.  Resync every connected peer as if
+ * it had just connected.  It accepts the data only while it sees us as
+ * MASTER and is not MASTER itself.
+ */
+void
+net_resync_peers(void)
+{
+	struct syncpeer *p;
+
+	for (p = LIST_FIRST(&cfgstate.peerlist); p; p = LIST_NEXT(p, link))
+		if (p->socket > -1)
+			timer_add("pfkey_snapshot", 2, pfkey_snapshot, p);
+}
+
 void
 net_connect(void)
 {

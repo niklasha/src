@@ -173,8 +173,10 @@ carp_update_state(enum RUNSTATE current_state)
 		log_msg(1, "carp_update_state: switching state to %s",
 		    carp_state_name(current_state));
 		cfgstate.runstate = current_state;
-		if (current_state == MASTER)
+		if (current_state == MASTER) {
 			pfkey_set_promisc();
+			net_resync_peers();
+		}
 		control_setrun();
 		net_ctl_update_state();
 	}
