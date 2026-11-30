@@ -1,4 +1,4 @@
-/*	$OpenBSD: tcp_var.h,v 1.196 2025/09/16 17:29:35 bluhm Exp $	*/
+/*	$OpenBSD: tcp_var.h,v 1.196.6.1 2026/11/30 14:23:23 bluhm Exp $	*/
 /*	$NetBSD: tcp_var.h,v 1.17 1996/02/13 23:44:24 christos Exp $	*/
 
 /*
@@ -203,6 +203,8 @@ struct tcpcb {
 	u_int	t_rcvoopack;		/* out-of-order packets received */
 	u_int	t_sndrexmitpack;	/* retransmit packets sent */
 	u_int	t_sndzerowin;		/* zero-window updates sent */
+
+	u_int	t_segqlen;		/* segment count in sequencing queue */
 };
 
 #define	intotcpcb(ip)	((struct tcpcb *)(ip)->inp_ppcb)
