@@ -1,4 +1,4 @@
-/*	$OpenBSD: pf.c,v 1.1242 2026/10/02 09:40:22 sashan Exp $ */
+/*	$OpenBSD: pf.c,v 1.1242.2.1 2026/11/30 14:46:39 bluhm Exp $ */
 
 /*
  * Copyright (c) 2001 Daniel Hartmeier
@@ -1338,10 +1338,14 @@ pf_state_insert(struct pfi_kif *kif, struct pf_state_key **skwp,
 			sks = pf_state_key_ref(skw);
 		}
 		st->key[PF_SK_STACK] = sks;
-	} else if (pf_state_key_attach(sks, st, PF_SK_STACK) == NULL) {
-		pf_state_key_detach(st, PF_SK_WIRE);
-		PF_STATE_EXIT_WRITE();
-		return (-1);
+	} else {
+		sks = pf_state_key_attach(sks, st, PF_SK_STACK);
+		if (sks == NULL) {
+			pf_state_key_detach(st, PF_SK_WIRE);
+			pf_state_key_unref(skw);
+			PF_STATE_EXIT_WRITE();
+			return (-1);
+		}
 	}
 
 	if (st->id == 0 && st->creatorid == 0) {
