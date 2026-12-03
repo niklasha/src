@@ -6,12 +6,18 @@ regress:
 	@echo SKIPPED
 .else
 
-PROGS =			vcpu
+PROGS =			vcpu commit
 WARNINGS =		yes
 
 REGRESS_TARGETS =	run-regress-vcpu
 run-regress-vcpu: vcpu
 	${SUDO} ./vcpu
+
+# Not in REGRESS_TARGETS on purpose: while it runs, the host is at the limit
+# of its guest memory and vmm(4) refuses every vm that vmd starts or
+# restarts.  Run it by name on a host without vms: make run-regress-commit
+run-regress-commit: commit
+	${SUDO} ./commit
 
 .if ! (make(clean) || make(cleandir) || make(obj))
 .include <bsd.own.mk>
