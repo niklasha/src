@@ -3281,6 +3281,8 @@ MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_LICENSE("GPL and additional rights");
 #endif /* __linux__ */
 
+#include <sys/sensors.h>
+
 #include <ddb/db_var.h>
 
 #include <drm/drm_utils.h>
@@ -3314,6 +3316,9 @@ int     amdgpu_detach(struct device *, int);
 int     amdgpu_activate(struct device *, int);
 void    amdgpu_attachhook(struct device *);
 int     amdgpu_forcedetach(struct amdgpu_device *);
+void	amdgpu_sensors_attach(struct amdgpu_device *);
+void	amdgpu_sensors_detach(struct amdgpu_device *);
+void	amdgpu_sensors_refresh(void *);
 
 bool	amdgpu_msi_ok(struct amdgpu_device *);
 
@@ -3870,6 +3875,8 @@ amdgpu_attachhook(struct device *self)
 	if (r)
 		goto out;
 
+	amdgpu_sensors_attach(adev);
+
 	/*
 	 * 1. don't init fbdev on hw without DCE
 	 * 2. don't init fbdev if there are no connectors
@@ -3992,6 +3999,185 @@ out:
 	}
 }
 
+/*
+ * Export the GPU temperatures, fan speed and power as hw.sensors,
+ * the counterpart of the hwmon attributes of amdgpu on Linux.  The
+ * state lives here rather than in struct amdgpu_device, one slot per
+ * device, so that adding it changes no header.
+ */
+#define AMDGPU_NSENSORS		8
+#define AMDGPU_NSENSORDEVS	4
+
+struct amdgpu_sensors {
+	struct amdgpu_device	*adev;
+	struct ksensordev	 sensordev;
+	struct ksensor		 sensors[AMDGPU_NSENSORS];
+	struct sensor_task	*sensortask;
+};
+
+static struct amdgpu_sensors amdgpu_sensors[AMDGPU_NSENSORDEVS];
+
+#define AMDGPU_SENSOR_EDGE	0
+#define AMDGPU_SENSOR_JUNCTION	1
+#define AMDGPU_SENSOR_MEM	2
+#define AMDGPU_SENSOR_FAN	3
+#define AMDGPU_SENSOR_POWER	4
+#define AMDGPU_SENSOR_CAP	5
+#define AMDGPU_SENSOR_CAP_DEF	6
+#define AMDGPU_SENSOR_CAP_MAX	7
+
+static const struct {
+	enum sensor_type	 type;
+	const char		*desc;
+	enum amd_pp_sensors	 pp;
+} amdgpu_sensor_info[AMDGPU_NSENSORS] = {
+	{ SENSOR_TEMP, "edge", AMDGPU_PP_SENSOR_EDGE_TEMP },
+	{ SENSOR_TEMP, "junction", AMDGPU_PP_SENSOR_HOTSPOT_TEMP },
+	{ SENSOR_TEMP, "memory", AMDGPU_PP_SENSOR_MEM_TEMP },
+	{ SENSOR_FANRPM, "fan", 0 },
+	{ SENSOR_WATTS, "power", AMDGPU_PP_SENSOR_GPU_AVG_POWER },
+	{ SENSOR_WATTS, "cap", 0 },
+	{ SENSOR_WATTS, "cap default", 0 },
+	{ SENSOR_WATTS, "cap max", 0 },
+};
+
+void
+amdgpu_sensors_attach(struct amdgpu_device *adev)
+{
+	struct amdgpu_sensors *as = NULL;
+	struct ksensor *s;
+	int i;
+
+	if (!adev->pm.dpm_enabled || adev->powerplay.pp_funcs == NULL)
+		return;
+
+	for (i = 0; i < AMDGPU_NSENSORDEVS; i++) {
+		if (amdgpu_sensors[i].adev == NULL) {
+			as = &amdgpu_sensors[i];
+			break;
+		}
+	}
+	if (as == NULL)
+		return;
+
+	memset(as, 0, sizeof(*as));
+	strlcpy(as->sensordev.xname, adev->self.dv_xname,
+	    sizeof(as->sensordev.xname));
+	for (i = 0; i < AMDGPU_NSENSORS; i++) {
+		s = &as->sensors[i];
+		s->type = amdgpu_sensor_info[i].type;
+		strlcpy(s->desc, amdgpu_sensor_info[i].desc, sizeof(s->desc));
+		s->flags = SENSOR_FINVALID;
+		sensor_attach(&as->sensordev, s);
+	}
+
+	/* the task may run at once, so set adev first */
+	as->adev = adev;
+	as->sensortask = sensor_task_register(as, amdgpu_sensors_refresh, 5);
+	if (as->sensortask == NULL) {
+		memset(as, 0, sizeof(*as));
+		return;
+	}
+	sensordev_install(&as->sensordev);
+}
+
+void
+amdgpu_sensors_detach(struct amdgpu_device *adev)
+{
+	struct amdgpu_sensors *as;
+	int i;
+
+	for (i = 0; i < AMDGPU_NSENSORDEVS; i++) {
+		as = &amdgpu_sensors[i];
+		if (as->adev != adev)
+			continue;
+
+		/* waits for a running refresh to finish */
+		sensor_task_unregister(as->sensortask);
+		sensordev_deinstall(&as->sensordev);
+		memset(as, 0, sizeof(*as));
+		return;
+	}
+}
+
+/* runs in the sensors thread, so the dpm calls may sleep */
+void
+amdgpu_sensors_refresh(void *arg)
+{
+	struct amdgpu_sensors *as = arg;
+	struct amdgpu_device *adev = as->adev;
+	struct ksensor *s;
+	uint32_t val, size;
+	int i, r;
+
+	for (i = 0; i < AMDGPU_NSENSORS; i++) {
+		s = &as->sensors[i];
+
+		/* same checks as the hwmon and AMDGPU_INFO_SENSOR paths */
+		if (adev->shutdown || adev->in_suspend ||
+		    amdgpu_in_reset(adev) || !adev->pm.dpm_enabled) {
+			s->flags |= SENSOR_FINVALID;
+			continue;
+		}
+
+		size = sizeof(val);
+		switch (i) {
+		case AMDGPU_SENSOR_FAN:
+			r = amdgpu_dpm_get_fan_speed_rpm(adev, &val);
+			break;
+		case AMDGPU_SENSOR_POWER:
+			r = amdgpu_dpm_read_sensor(adev,
+			    AMDGPU_PP_SENSOR_GPU_AVG_POWER, &val, &size);
+			if (r) {
+				/* older parts only report input power */
+				size = sizeof(val);
+				r = amdgpu_dpm_read_sensor(adev,
+				    AMDGPU_PP_SENSOR_GPU_INPUT_POWER, &val,
+				    &size);
+			}
+			break;
+		case AMDGPU_SENSOR_CAP:
+			r = amdgpu_dpm_get_power_limit(adev, &val,
+			    PP_PWR_LIMIT_CURRENT, PP_PWR_TYPE_SUSTAINED);
+			val <<= 8;	/* watts to 24.8, as for power */
+			break;
+		case AMDGPU_SENSOR_CAP_DEF:
+			r = amdgpu_dpm_get_power_limit(adev, &val,
+			    PP_PWR_LIMIT_DEFAULT, PP_PWR_TYPE_SUSTAINED);
+			val <<= 8;
+			break;
+		case AMDGPU_SENSOR_CAP_MAX:
+			r = amdgpu_dpm_get_power_limit(adev, &val,
+			    PP_PWR_LIMIT_MAX, PP_PWR_TYPE_SUSTAINED);
+			val <<= 8;
+			break;
+		default:
+			r = amdgpu_dpm_read_sensor(adev,
+			    amdgpu_sensor_info[i].pp, &val, &size);
+			break;
+		}
+		if (r) {
+			s->flags |= SENSOR_FINVALID;
+			continue;
+		}
+
+		switch (s->type) {
+		case SENSOR_TEMP:
+			/* millidegrees C to microkelvin */
+			s->value = (int64_t)(int32_t)val * 1000 + 273150000;
+			break;
+		case SENSOR_WATTS:
+			/* watts in 24.8 fixed point to microwatts */
+			s->value = ((int64_t)val * 1000000) >> 8;
+			break;
+		default:
+			s->value = val;
+			break;
+		}
+		s->flags &= ~SENSOR_FINVALID;
+	}
+}
+
 /* from amdgpu_exit amdgpu_driver_unload_kms */
 int
 amdgpu_detach(struct device *self, int flags)
@@ -4000,6 +4186,8 @@ amdgpu_detach(struct device *self, int flags)
 
 	if (adev == NULL)
 		return 0;
+
+	amdgpu_sensors_detach(adev);
 
 	amdgpu_refcnt--;
 
