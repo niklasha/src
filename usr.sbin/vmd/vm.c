@@ -211,7 +211,7 @@ start_vm(struct vmd_vm *vm, int fd)
 {
 	struct vcpu_reg_state	 vrs;
 	int			 ret, nicfds[VM_MAX_NICS_PER_VM];
-	size_t			 i;
+	size_t			 i, memsize;
 
 	/*
 	 * We first try to initialize and allocate memory before bothering
@@ -222,12 +222,34 @@ start_vm(struct vmd_vm *vm, int fd)
 	/* Create the vm in vmm(4). */
 	ret = vmm_create_vm(vm);
 	if (ret) {
-		struct rlimit lim;
-		char buf[FMT_SCALED_STRSIZE];
-		if (ret == ENOMEM && getrlimit(RLIMIT_DATA, &lim) == 0) {
-			if (fmt_scaled(lim.rlim_cur, buf) == 0)
-				fatalx("could not allocate guest memory (data "
-				    "limit is %s)", buf);
+		if (ret == ENOMEM) {
+			/*
+			 * vmm(4) creates the guest memory, vmd's data size
+			 * limit has no part in it.  The usual reason is the
+			 * check of the sum of all guest memory against the
+			 * host's RAM; the other is the limit on the vcpus of
+			 * all vms of the host together.  The kernel logs the
+			 * numbers of either refusal, but at most one line in
+			 * ten seconds whatever the reason, so there may be
+			 * no line for this vm, or only one about another vm
+			 * or the other limit.
+			 */
+			memsize = 0;
+			for (i = 0; i < vm->vm_params.vmc_nmemranges; i++) {
+				if (vm->vm_params.vmc_memranges[i].vmr_type !=
+				    VM_MEM_MMIO)
+					memsize += vm->vm_params.
+					    vmc_memranges[i].vmr_size;
+			}
+			log_warnx("vm %s: vmm(4) refused the vm with %zu MB "
+			    "of guest memory and %zu vcpus: more memory than "
+			    "this host can keep in RAM beside the other vms, "
+			    "or more vcpus than the host allows all vms "
+			    "together, or the kernel is out of memory (dmesg "
+			    "may have the numbers: vmm(4) logs at most one "
+			    "refusal in ten seconds)",
+			    vm->vm_params.vmc_name, memsize / (1024 * 1024),
+			    vm->vm_params.vmc_ncpus);
 		} else {
 			errno = ret;
 			log_warn("could not create vm");
