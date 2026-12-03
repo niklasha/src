@@ -26,8 +26,10 @@
 #include <sys/proc.h>
 #include <sys/ioctl.h>
 #include <sys/malloc.h>
+#include <sys/mount.h>
 #include <sys/signalvar.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 
 #include <uvm/uvm_extern.h>
 #include <uvm/uvm_aobj.h>
@@ -39,6 +41,30 @@
 struct vmm_softc *vmm_softc;
 struct pool vm_pool;
 struct pool vcpu_pool;
+
+/*
+ * Guest memory is wired page by page as the guest touches it and nothing
+ * else bounds the sum, so vm_create() refuses a vm whose memory would not
+ * fit in RAM next to the memory already promised to the other vms.
+ *
+ * vmm_hostreserve_mb plus 1/vmm_hostreserve_div of the managed pages is
+ * what is kept back for the host's kernel and userland on top of the
+ * buffer cache floor and the pagedaemon's free target: 2 GB on a 32 GB
+ * host, 1.2 GB on 7 GB.  A negative vmm_hostreserve_mb turns the check
+ * off; the count is kept regardless.  A vmm_hostreserve_div of 0 or less
+ * leaves out the proportional part.  Both can be changed with ddb(4) or
+ * built in with "option VMM_HOSTRESERVE_MB=n" and
+ * "option VMM_HOSTRESERVE_DIV=n".
+ */
+#ifndef VMM_HOSTRESERVE_MB
+#define VMM_HOSTRESERVE_MB	1024
+#endif
+#ifndef VMM_HOSTRESERVE_DIV
+#define VMM_HOSTRESERVE_DIV	32
+#endif
+int	vmm_hostreserve_mb = VMM_HOSTRESERVE_MB;
+int	vmm_hostreserve_div = VMM_HOSTRESERVE_DIV;
+size_t	vmm_committed_pages;		/* [v] guest memory of all vms */
 
 int	vmm_probe(struct device *, void *, void *);
 int	vmm_activate(struct device *, int);
@@ -59,6 +85,9 @@ int	vmm_dev_enter(int);
 void	vmm_dev_exit(void);
 int	vm_create(struct vm_create_params *, struct proc *);
 size_t	vm_create_check_mem_ranges(struct vm_create_params *);
+int	vmm_refusal_ratecheck(void);
+size_t	vmm_commit_limit(void);
+int	vmm_commit_check(struct vm_create_params *, size_t);
 int	vm_intr_pending(struct vm *, struct vm_intr_params *);
 int	vm_resetcpu(struct vm *, struct vm_resetcpu_params *);
 int	vm_rwvmparams(struct vm *, struct vm_rwvmparams_params *, int);
@@ -325,6 +354,95 @@ vm_find_vcpu(struct vm *vm, uint32_t id)
 }
 
 /*
+ * vmm_refusal_ratecheck
+ *
+ * vm_create() logs why it refuses a vm for want of memory or vcpus, but
+ * no more than one line in ten seconds, whatever the reason. The caller
+ * holds vm_lock, which serialises the state.
+ *
+ * Return Values:
+ *  1: the refusal may be logged
+ *  0: it may not
+ */
+int
+vmm_refusal_ratecheck(void)
+{
+	static struct timeval lastmsg;
+	static const struct timeval msgintvl = { 10, 0 };
+
+	rw_assert_wrlock(&vmm_softc->vm_lock);
+
+	return (ratecheck(&lastmsg, &msgintvl));
+}
+
+/*
+ * vmm_commit_limit
+ *
+ * The number of pages of guest memory all vms together may be given: the
+ * pages uvm manages, less what the pagedaemon cannot take back from the
+ * buffer cache (buflowpages), less the free pages it insists on
+ * (uvmexp.freetarg), less vmm_hostreserve_mb and 1/vmm_hostreserve_div of
+ * the managed pages for the host's kernel and userland.  Guests that
+ * have touched more than this leave the pagedaemon nothing but the
+ * host's own userland to page out.
+ *
+ * The limit is never below half of the managed pages, so that a small
+ * host, where the fixed reserve would leave next to nothing, can still
+ * run a vm.
+ */
+size_t
+vmm_commit_limit(void)
+{
+	long limit, floor;
+
+	limit = (long)uvmexp.npages - buflowpages - uvmexp.freetarg -
+	    (long)vmm_hostreserve_mb * (1024 * 1024 / PAGE_SIZE);
+	if (vmm_hostreserve_div > 0)
+		limit -= uvmexp.npages / vmm_hostreserve_div;
+	floor = uvmexp.npages / 2;
+	if (limit < floor)
+		limit = floor;
+
+	return (limit);
+}
+
+/*
+ * vmm_commit_check
+ *
+ * Decide whether a new vm with 'npages' pages of guest memory may be
+ * created. The caller holds vm_lock.
+ *
+ * Return Values:
+ *  0: the memory fits, or the check is turned off
+ *  ENOMEM: the memory does not fit
+ */
+int
+vmm_commit_check(struct vm_create_params *vcp, size_t npages)
+{
+	size_t limit;
+
+	rw_assert_wrlock(&vmm_softc->vm_lock);
+
+	if (vmm_hostreserve_mb < 0)
+		return (0);
+
+	limit = vmm_commit_limit();
+	if (npages <= limit && vmm_committed_pages <= limit - npages)
+		return (0);
+
+	if (vmm_refusal_ratecheck())
+		printf("%s: vm %.*s: %zu MB of guest memory would exceed "
+		    "what this host can keep in RAM (%zu MB already "
+		    "committed, limit %zu MB)\n", vmm_softc->sc_dev.dv_xname,
+		    VMM_MAX_NAME_LEN - 1, vcp->vcp_name,
+		    npages / (1024 * 1024 / PAGE_SIZE),
+		    vmm_committed_pages / (1024 * 1024 / PAGE_SIZE),
+		    limit / (1024 * 1024 / PAGE_SIZE));
+
+	return (ENOMEM);
+}
+
+/*
  * vm_create
  *
  * Creates the in-memory VMM structures for the VM defined by 'vcp'. The
@@ -333,7 +451,8 @@ vm_find_vcpu(struct vm *vm, uint32_t id)
  *
  * Return Values:
  *  0: the create operation was successful
- *  ENOMEM: out of memory
+ *  ENOMEM: out of memory, or the guest memory does not fit in the host's
+ *      RAM next to that of the existing vms (see vmm_commit_check)
  *  various other errors from vcpu_init/vm_impl_init
  */
 int
@@ -368,16 +487,26 @@ vm_create(struct vm_create_params *vcp, struct proc *p)
 	 */
 	rw_enter_write(&vmm_softc->vm_lock);
 	if (vmm_softc->vcpu_ct + vcp->vcp_ncpus > vmm_softc->vcpu_max) {
-		DPRINTF("%s: maximum vcpus (%lu) reached\n", __func__,
-		    vmm_softc->vcpu_max);
+		if (vmm_refusal_ratecheck())
+			printf("%s: vm %.*s: %zu vcpus would exceed the "
+			    "limit (%zu already in use, limit %zu)\n",
+			    vmm_softc->sc_dev.dv_xname, VMM_MAX_NAME_LEN - 1,
+			    vcp->vcp_name, vcp->vcp_ncpus, vmm_softc->vcpu_ct,
+			    vmm_softc->vcpu_max);
 		rw_exit_write(&vmm_softc->vm_lock);
 		return (ENOMEM);
 	}
+	if ((ret = vmm_commit_check(vcp, atop(memsize))) != 0) {
+		rw_exit_write(&vmm_softc->vm_lock);
+		return (ret);
+	}
 	vmm_softc->vcpu_ct += vcp->vcp_ncpus;
 	vmm_softc->vm_ct++;
+	vmm_committed_pages += atop(memsize);
 	if ((ret = vmm_start()) != 0) {
 		vmm_softc->vm_ct--;
 		vmm_softc->vcpu_ct -= vcp->vcp_ncpus;
+		vmm_committed_pages -= atop(memsize);
 		if (vmm_softc->vm_ct < 1)
 			vmm_stop();
 		rw_exit_write(&vmm_softc->vm_lock);
@@ -509,6 +638,7 @@ err:
 	rw_enter_write(&vmm_softc->vm_lock);
 	vmm_softc->vm_ct--;
 	vmm_softc->vcpu_ct -= vcp->vcp_ncpus;
+	vmm_committed_pages -= atop(memsize);
 	if (vmm_softc->vm_ct < 1)
 		vmm_stop();
 	rw_exit_write(&vmm_softc->vm_lock);
@@ -977,6 +1107,7 @@ int
 vm_rele(struct vm *vm)
 {
 	int nvcpu;
+	size_t npages;
 
 	/*
 	 * May sleep if we drop the last reference and teardown,
@@ -988,6 +1119,7 @@ vm_rele(struct vm *vm)
 		return (0);
 
 	nvcpu = vm->vm_vcpu_ct;
+	npages = atop(vm->vm_memory_size);
 
 	vm_teardown(&vm);
 
@@ -995,6 +1127,7 @@ vm_rele(struct vm *vm)
 	rw_enter_write(&vmm_softc->vm_lock);
 	vmm_softc->vm_ct--;
 	vmm_softc->vcpu_ct -= nvcpu;
+	vmm_committed_pages -= npages;
 	if (vmm_softc->vm_ct < 1)
 		vmm_stop();
 	rw_exit_write(&vmm_softc->vm_lock);
