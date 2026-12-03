@@ -660,7 +660,7 @@ vmm_start_vm(struct imsg *imsg, uint32_t *id, pid_t *pid)
 	struct vmd_vm		*vm, vm_copy;
 	char			*nargv[10], num[32], vmm_fd[32], psp_fd[32];
 	int			 ret = EINVAL;
-	int			 fds[2];
+	int			 fds[2] = { -1, -1 };
 	pid_t			 vm_pid;
 	size_t			 i, j, sz;
 	uint32_t		 peer_id;
@@ -684,6 +684,7 @@ vmm_start_vm(struct imsg *imsg, uint32_t *id, pid_t *pid)
 	vm_pid = fork();
 	if (vm_pid == -1) {
 		log_warn("%s: start child failed", __func__);
+		close_fd(fds[1]);
 		ret = EIO;
 		goto err;
 	}
@@ -826,6 +827,8 @@ vmm_start_vm(struct imsg *imsg, uint32_t *id, pid_t *pid)
 	return (0);
 
  err:
+	/* Our end of the pipe has no owner before vmm_pipe() takes it. */
+	close_fd(fds[0]);
 	if (!vm->vm_from_config)
 		vm_remove(vm, __func__);
 
