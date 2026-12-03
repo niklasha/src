@@ -263,6 +263,16 @@ vm_start_complete(struct imsg *imsg, int *ret, int autoconnect)
 				warnx("invalid template");
 				*ret = EINVAL;
 				break;
+			case ENOMEM:
+				warnx("start vm command failed: the guest "
+				    "memory would exceed what this host can "
+				    "keep in RAM beside the other vms, or "
+				    "the host's limit on the vcpus of all "
+				    "vms would be exceeded, or vmd or vmm(4) "
+				    "ran out of memory (see the vmd log; "
+				    "dmesg may have the numbers)");
+				*ret = EIO;
+				break;
 			default:
 				errno = res;
 				warn("start vm command failed");
