@@ -1267,6 +1267,7 @@ relay_expand_http(struct ctl_relay_event *cre, char *val, char *buf,
 		return (NULL);
 
 	if (strstr(val, "$HOST") != NULL) {
+		memset(&key, 0, sizeof(key));
 		key.kv_key = "Host";
 		/* look up the Host header for $HOST expansion */
 		host = kv_find(&desc->http_headers, &key);
@@ -1614,6 +1615,7 @@ relay_httpurl_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	    kv->kv_key == NULL)
 		return (0);
 
+	memset(&key, 0, sizeof(key));
 	key.kv_key = "Host";
 	host = kv_find(&desc->http_headers, &key);
 
@@ -1645,6 +1647,7 @@ relay_httpcookie_test(struct ctl_relay_event *cre, struct relay_rule *rule,
 	if (kv->kv_type != KEY_TYPE_COOKIE)
 		return (0);
 
+	memset(&key, 0, sizeof(key));
 	switch (cre->dir) {
 	case RELAY_DIR_REQUEST:
 		key.kv_key = "Cookie";
@@ -1728,6 +1731,7 @@ relay_apply_actions(struct ctl_relay_event *cre, struct kvlist *actions,
 
 	memset(&kvcopy, 0, sizeof(kvcopy));
 	memset(&matchcopy, 0, sizeof(matchcopy));
+	memset(&key, 0, sizeof(key));
 
 	ret = -1;
 	kp = mp = NULL;
