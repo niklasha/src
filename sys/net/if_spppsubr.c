@@ -1829,7 +1829,7 @@ sppp_lcp_RCR(struct sppp *sp, struct lcp_header *h, int len)
 				addlog("[invalid] ");
 			break;
 		case LCP_OPT_AUTH_PROTO:
-			if (len < 4) {
+			if (len < 4 || p[1] < 4) {
 				if (debug)
 					addlog("[invalid] ");
 				break;
@@ -3388,6 +3388,9 @@ sppp_chap_input(struct sppp *sp, struct mbuf *m)
 	h = mtod (m, struct lcp_header*);
 	if (len > ntohs (h->len))
 		len = ntohs (h->len);
+	if ((h->type == CHAP_RESPONSE && sp->hisauth.proto != PPP_CHAP) ||
+	    (h->type != CHAP_RESPONSE && sp->myauth.proto != PPP_CHAP))
+		return;
 
 	switch (h->type) {
 	/* challenge, failure and success are his authproto */
@@ -3781,6 +3784,9 @@ sppp_pap_input(struct sppp *sp, struct mbuf *m)
 	h = mtod (m, struct lcp_header*);
 	if (len > ntohs (h->len))
 		len = ntohs (h->len);
+	if ((h->type == PAP_REQ && sp->hisauth.proto != PPP_PAP) ||
+	    (h->type != PAP_REQ && sp->myauth.proto != PPP_PAP))
+		return;
 	switch (h->type) {
 	/* PAP request is my authproto */
 	case PAP_REQ:
