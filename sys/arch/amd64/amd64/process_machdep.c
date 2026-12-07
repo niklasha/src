@@ -265,6 +265,7 @@ process_write_xstate(struct proc *p, void *addr)
 	    (xsave_mask & XSTATE_COMPONENT_SSE)) {
 		memcpy(area->legacy_region, new_area->legacy_region,
 		    sizeof(area->legacy_region));
+		((struct fxsave64 *)area)->fx_mxcsr &= fpu_mxcsr_mask;
 		area->xsave_header.xstate_bv |= xsave_mask &
 		    (XSTATE_COMPONENT_X87 | XSTATE_COMPONENT_SSE);
 	}
