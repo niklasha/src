@@ -203,6 +203,8 @@ struct tcpcb {
 	u_int	t_rcvoopack;		/* out-of-order packets received */
 	u_int	t_sndrexmitpack;	/* retransmit packets sent */
 	u_int	t_sndzerowin;		/* zero-window updates sent */
+
+	u_int	t_segqlen;		/* segment count in sequencing queue */
 };
 
 #define	intotcpcb(ip)	((struct tcpcb *)(ip)->inp_ppcb)
