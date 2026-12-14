@@ -2714,7 +2714,7 @@ sysctl_sysvipc(int *name, u_int namelen, void *where, size_t *sizep)
 			return (ENOMEM);
 		}
 
-		avail = infolen = min(*sizep, infolen);
+		avail = infolen = ulmin(*sizep, infolen);
 		info = malloc(infolen, M_TEMP, M_WAITOK | M_ZERO);
 
 		memcpy(&info->seminfo, &seminfo_tmp, sizeof(info->seminfo));
@@ -2773,7 +2773,7 @@ sysctl_sysvipc(int *name, u_int namelen, void *where, size_t *sizep)
 			return (ENOMEM);
 		}
 
-		avail = infolen = min(*sizep, infolen); 
+		avail = infolen = ulmin(*sizep, infolen); 
 		info = malloc(infolen, M_TEMP, M_WAITOK | M_ZERO);
 
 		memcpy(&info->shminfo, &shminfo_tmp, sizeof(info->shminfo));
