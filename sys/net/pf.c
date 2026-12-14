@@ -2274,7 +2274,6 @@ pf_free_state(struct pf_state *st)
 			pf_rm_rule(NULL, ri->r);
 		pool_put(&pf_rule_item_pl, ri);
 	}
-	pf_normalize_tcp_cleanup(st);
 	pfi_kif_unref(st->kif, PFI_KIF_REF_STATE);
 	pf_state_list_remove(&pf_state_list, st);
 	if (st->tag)
@@ -9112,6 +9111,7 @@ pf_state_unref(struct pf_state *st)
 		KASSERT((TAILQ_NEXT(st, entry_list) == NULL) ||
 		    (TAILQ_NEXT(st, entry_list) == _Q_INVALID));
 
+		pf_normalize_tcp_cleanup(st);
 		pf_state_key_unref(st->key[PF_SK_WIRE]);
 		pf_state_key_unref(st->key[PF_SK_STACK]);
 
