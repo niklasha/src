@@ -11,7 +11,7 @@
    Copyright (c) 2002      Greg Stein <gstein@users.sourceforge.net>
    Copyright (c) 2002      Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
    Copyright (c) 2002-2006 Karl Waclawek <karl@waclawek.net>
-   Copyright (c) 2017-2021 Sebastian Pipping <sebastian@pipping.org>
+   Copyright (c) 2017-2026 Sebastian Pipping <sebastian@pipping.org>
    Copyright (c) 2025      Alfonso Gregory <gfunni234@gmail.com>
    Licensed under the MIT license:
 
@@ -55,6 +55,16 @@ NS(XmlGetUtf16InternalEncoding)(void) {
   return (*(const char *)&n ? &ns(internal_little2_encoding).enc
                             : &ns(internal_big2_encoding).enc);
 #  endif
+}
+
+const ENCODING *
+NS(XmlGetUtf16LittleEndianEncoding)(void) {
+  return &ns(little2_encoding).enc;
+}
+
+const ENCODING *
+NS(XmlGetUtf16BigEndianEncoding)(void) {
+  return &ns(big2_encoding).enc;
 }
 
 static const ENCODING *const NS(encodings)[] = {
