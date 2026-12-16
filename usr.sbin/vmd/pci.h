@@ -138,6 +138,7 @@ int pci_add_msi_capability(uint8_t);
 int pci_add_msix_capability(uint8_t, uint16_t);
 void pci_assert_irq(uint8_t, uint16_t);
 void pci_deassert_irq(uint8_t);
+int pci_irq_legacy(uint8_t);
 uint8_t pci_get_dev_irq(uint8_t);
 uint16_t pci_get_subsys_id(uint8_t);
 

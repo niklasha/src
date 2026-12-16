@@ -482,7 +482,7 @@ virtio_pci_msix_io(struct virtio_dev *dev, int dir, uint16_t reg,
 		return (0);
 	}
 	if (dir == VEI_DIR_OUT && actual == VIO1_PCI_DEVICE_STATUS &&
-	    sz == 1 && *data == 0) {
+	    sz == 1 && (uint8_t)*data == 0) {
 		dev->pci_cfg.config_msix_vector = VIRTIO_MSI_NO_VECTOR;
 		for (i = 0; i < dev->num_queues; i++)
 			dev->vq[i].q_msix_vector = VIRTIO_MSI_NO_VECTOR;
@@ -574,6 +574,7 @@ virtio_io_cfg(struct virtio_dev *dev, int dir, uint8_t reg, uint32_t data,
 				/* Reset device and virtqueues (if any). */
 				dev->driver_feature = 0;
 				dev->isr = 0;
+				dev->isr_unsent = 0;
 
 				/*
 				 * No ISR read will lower the INTx line for
@@ -1851,6 +1852,22 @@ virtio_dev_launch(struct vmd_vm *vm, struct virtio_dev *dev)
 	launch_via_parent = (dev->dev_type == VMD_DEVTYPE_VIOFS &&
 	    dev->viofs.credmode == VMSHARE_CRED_TRANSPARENT);
 
+	/*
+	 * vionet and vioblk send their isr bits with each assert, and the
+	 * guest's ISR reads are answered here.  Set before the device struct
+	 * is copied to the child, which checks the flag.
+	 */
+	dev->isr_shadowed = (dev->dev_type == VMD_DEVTYPE_NET ||
+	    dev->dev_type == VMD_DEVTYPE_DISK);
+	dev->isr_shadow = 0;
+	dev->isr_resets = 0;
+	dev->isr_unsent = 0;
+	if (dev->isr_shadowed &&
+	    pthread_mutex_init(&dev->isr_mtx, NULL) != 0) {
+		log_warnx("%s: can't initialize isr mutex", __func__);
+		dev->isr_shadowed = 0;
+	}
+
 	if (launch_via_parent) {
 		/*
 		 * libevent's SIGPIPE handler is not armed yet (we run during
@@ -2323,19 +2340,63 @@ virtio_dispatch_dev(int fd, short event, void *arg)
 }
 
 
+/*
+ * Line change from a device process with an ISR shadow.  Runs on the
+ * event thread, in the order the device sent the changes.
+ */
+static void
+virtio_shadow_kick(struct virtio_dev *dev, struct viodev_msg *msg)
+{
+	mutex_lock(&dev->isr_mtx);
+	if (msg->state == INTR_STATE_ASSERT) {
+		/* Sent before a reset the device has not answered yet. */
+		if (dev->isr_resets > 0)
+			goto out;
+		if (msg->data_valid)
+			dev->isr_shadow |= (uint8_t)msg->data;
+		/*
+		 * On INTx, an assert whose bits a guest ISR read has already
+		 * collected would leave the line up with nothing to report.
+		 * MSI and MSI-X interrupts are per vector and always sent.
+		 */
+		if (dev->isr_shadow != 0 || !pci_irq_legacy(dev->pci_id))
+			virtio_inject_irq(dev, msg->vq_idx);
+	} else if (msg->state == INTR_STATE_DEASSERT) {
+		/*
+		 * With a shadow, the guest's ISR reads never reach the
+		 * device, so only a device reset sends this.  Everything
+		 * the device sent before it is gone.
+		 */
+		dev->isr_shadow = 0;
+		if (dev->isr_resets > 0)
+			dev->isr_resets--;
+		else
+			log_warnx("%s: deassert from device %u without a reset",
+			    __func__, (unsigned int)dev->pci_id);
+		pci_deassert_irq(dev->pci_id);
+	}
+out:
+	mutex_unlock(&dev->isr_mtx);
+}
+
 static int
 handle_dev_msg(struct viodev_msg *msg, struct virtio_dev *gdev)
 {
 	switch (msg->type) {
 	case VIODEV_MSG_KICK:
 		/*
-		 * Device processes send every change of their INTx line,
-		 * the deassert for an ISR read included, on this channel.
+		 * Device processes send every change of their INTx line on
+		 * this channel (without a shadow, the deassert for an ISR
+		 * read included; with one, see virtio_shadow_kick()).
 		 * This thread alone then changes the line, in the order the
 		 * device made the changes.  A deassert in a sync reply would
 		 * be applied on a vcpu thread and could land after, and
 		 * undo, an assert for a completion that followed the read.
 		 */
+		if (gdev->isr_shadowed) {
+			virtio_shadow_kick(gdev, msg);
+			break;
+		}
 		if (msg->state == INTR_STATE_ASSERT)
 			virtio_inject_irq(gdev, msg->vq_idx);
 		else if (msg->state == INTR_STATE_DEASSERT)
@@ -2388,11 +2449,45 @@ virtio_pci_io(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 	struct imsgbuf *ibuf = &dev->sync_iev.ibuf;
 	struct imsg imsg;
 	struct viodev_msg msg;
-	int ret = 0;
+	int ret = 0, reset = 0;
+
+	/*
+	 * ISR read: answer from the shadow, without a round trip to the
+	 * device process and without waiting for another vCPU's sync IO.
+	 * The read clears the ISR and lowers the INTx line, under isr_mtx
+	 * so an assert from the event thread lands before or after both.
+	 */
+	if (dev->isr_shadowed && dir == VEI_DIR_IN &&
+	    (reg & 0xFF00) == VIO1_ISR_BAR_OFFSET) {
+		mutex_lock(&dev->isr_mtx);
+		*data = dev->isr_shadow;
+		dev->isr_shadow = 0;
+		pci_deassert_irq(dev->pci_id);
+		mutex_unlock(&dev->isr_mtx);
+		return (0);
+	}
 
 	mutex_lock(&vcpu_sync_mtx);
 	if (virtio_pci_msix_io(dev, dir, reg, data, sz))
 		goto out;
+
+	/*
+	 * Device reset: discard the shadow now, and every assert the device
+	 * sent before it handles the reset (see virtio_shadow_kick()).
+	 * Counted before the write is sent, so the device's answer cannot
+	 * arrive first.
+	 */
+	if (dev->isr_shadowed && dir == VEI_DIR_OUT &&
+	    (reg & 0xFF00) == VIO1_CFG_BAR_OFFSET &&
+	    (reg & 0xFF) == VIO1_PCI_DEVICE_STATUS && sz == 1 &&
+	    (uint8_t)*data == 0) {
+		mutex_lock(&dev->isr_mtx);
+		dev->isr_resets++;
+		dev->isr_shadow = 0;
+		pci_deassert_irq(dev->pci_id);
+		mutex_unlock(&dev->isr_mtx);
+		reset = 1;
+	}
 
 	memset(&msg, 0, sizeof(msg));
 	msg.reg = reg;
@@ -2473,6 +2568,13 @@ virtio_pci_io(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 
 	ret = 0;
 out:
+	if (ret == -1 && reset) {
+		/* The device never got the reset: no answer will come. */
+		mutex_lock(&dev->isr_mtx);
+		if (dev->isr_resets > 0)
+			dev->isr_resets--;
+		mutex_unlock(&dev->isr_mtx);
+	}
 	mutex_unlock(&vcpu_sync_mtx);
 	return (ret);
 }
@@ -2489,6 +2591,12 @@ virtio_assert_irq(struct virtio_dev *dev, int vcpu, uint16_t vq_idx)
 	msg.vq_idx = vq_idx;
 	msg.type = VIODEV_MSG_KICK;
 	msg.state = INTR_STATE_ASSERT;
+	if (dev->isr_shadowed) {
+		/* Single-threaded device processes only (vioblk). */
+		msg.data = dev->isr_unsent;
+		msg.data_valid = 1;
+		dev->isr_unsent = 0;
+	}
 
 	ret = imsg_compose_event(&dev->async_iev, IMSG_DEVOP_MSG, 0, 0, -1,
 	    &msg, sizeof(msg));

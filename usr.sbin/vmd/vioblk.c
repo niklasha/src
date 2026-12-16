@@ -431,6 +431,7 @@ vioblk_notifyq(struct virtio_dev *dev, uint16_t vq_idx)
 			    "@ 0x%llx",__func__, desc->addr);
 
 		dev->isr |= 1;
+		dev->isr_unsent |= 1;
 		notify = 1;
 
 		used->ring[used->idx & vq_info->mask].id = cmd_desc_idx;
@@ -454,6 +455,7 @@ reset:
 	 */
 	dev->status |= DEVICE_NEEDS_RESET;
 	dev->isr |= VIRTIO_CONFIG_ISR_CONFIG_CHANGE;
+	dev->isr_unsent |= VIRTIO_CONFIG_ISR_CONFIG_CHANGE;
 	return (1);
 }
 
@@ -586,9 +588,14 @@ handle_sync_io(int fd, short event, void *arg)
 			break;
 		case VIODEV_MSG_IO_WRITE:
 			/* Write IO: no reply needed, but maybe an irq assert */
+			/*
+			 * With an ISR shadow, isr stays set until a reset;
+			 * isr_unsent holds what this assert reports.
+			 */
 			if (vioblk_write(dev, &msg))
 				virtio_assert_irq(dev, 0,
-				    (dev->isr & VIRTIO_CONFIG_ISR_CONFIG_CHANGE) ?
+				    ((dev->isr_shadowed ? dev->isr_unsent :
+				    dev->isr) & VIRTIO_CONFIG_ISR_CONFIG_CHANGE) ?
 				    VIODEV_QUEUE_CONFIG : (uint16_t)msg.data);
 			break;
 		case VIODEV_MSG_SHUTDOWN:
