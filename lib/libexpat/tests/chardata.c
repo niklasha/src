@@ -9,7 +9,7 @@
    Copyright (c) 2002-2004 Fred L. Drake, Jr. <fdrake@users.sourceforge.net>
    Copyright (c) 2003      Greg Stein <gstein@users.sourceforge.net>
    Copyright (c) 2016      Gilles Espinasse <g.esp@free.fr>
-   Copyright (c) 2016-2023 Sebastian Pipping <sebastian@pipping.org>
+   Copyright (c) 2016-2026 Sebastian Pipping <sebastian@pipping.org>
    Copyright (c) 2017      Joe Orton <jorton@redhat.com>
    Copyright (c) 2017      Rhodri James <rhodri@wildebeest.org.uk>
    Copyright (c) 2022      Sean McBride <sean@rogue-research.com>
@@ -49,7 +49,21 @@
 #include <string.h>
 
 #include "chardata.h"
-#include "../lib/xcsinc.c"
+
+#if ! defined(EXPAT_XCS_H)
+
+#  include <stddef.h>         // size_t
+#  include "expat_external.h" // for  XML_Char
+
+extern size_t xcslen(const XML_Char *s);
+
+extern int xcscmp(const XML_Char *a, const XML_Char *b);
+extern int xcsncmp(const XML_Char *a, const XML_Char *b, size_t len);
+
+extern const XML_Char *xcsnstr(const XML_Char *haystack, const XML_Char *needle,
+                               size_t maxLen);
+
+#endif // ! defined(EXPAT_XCS_H)
 
 void
 CharData_Init(CharData *storage) {

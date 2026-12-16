@@ -7,7 +7,7 @@
                                  |_| XML parser
 
    Copyright (c) 2017      Rhodri James <rhodri@wildebeest.org.uk>
-   Copyright (c) 2017-2023 Sebastian Pipping <sebastian@pipping.org>
+   Copyright (c) 2017-2026 Sebastian Pipping <sebastian@pipping.org>
    Copyright (c) 2022      Sean McBride <sean@rogue-research.com>
    Copyright (c) 2026      Matthew Fernandez <matthew.fernandez@gmail.com>
    Licensed under the MIT license:
@@ -48,22 +48,33 @@
 #include "structdata.h"
 #include "minicheck.h"
 
+#if ! defined(EXPAT_XCS_H)
+
+#  include <stddef.h>         // size_t
+#  include "expat_external.h" // for  XML_Char
+
+extern size_t xcslen(const XML_Char *s);
+
+extern int xcscmp(const XML_Char *a, const XML_Char *b);
+extern int xcsncmp(const XML_Char *a, const XML_Char *b, size_t len);
+
+extern const XML_Char *xcsnstr(const XML_Char *haystack, const XML_Char *needle,
+                               size_t maxLen);
+
+#endif // ! defined(EXPAT_XCS_H)
+
 #define STRUCT_EXTENSION_COUNT 8
 
 #ifdef XML_UNICODE_WCHAR_T
 #  include <wchar.h>
 #  define XML_FMT_STR "ls"
-#  define xcstrlen(s) wcslen(s)
-#  define xcstrcmp(s, t) wcscmp((s), (t))
 #else
 #  define XML_FMT_STR "s"
-#  define xcstrlen(s) strlen(s)
-#  define xcstrcmp(s, t) strcmp((s), (t))
 #endif
 
 static XML_Char *
 xmlstrdup(const XML_Char *s) {
-  size_t byte_count = (xcstrlen(s) + 1) * sizeof(XML_Char);
+  size_t byte_count = (xcslen(s) + 1) * sizeof(XML_Char);
   XML_Char *const dup = malloc(byte_count);
 
   assert(dup != NULL);
@@ -128,7 +139,7 @@ StructData_CheckItems(StructData *storage, const StructDataEntry *expected,
       assert(got != NULL);
       assert(want != NULL);
 
-      if (xcstrcmp(got->str, want->str) != 0) {
+      if (xcscmp(got->str, want->str) != 0) {
         StructData_Dispose(storage);
         fail("structure got bad string");
       } else {
