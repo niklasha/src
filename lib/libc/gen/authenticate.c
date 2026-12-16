@@ -374,6 +374,8 @@ auth_usercheck(char *name, char *style, char *type, char *password)
 	} else
 		as = NULL;
 	as = auth_verify(as, style, name, lc->lc_class, (char *)NULL);
+	if (as != NULL && (auth_getstate(as) & AUTH_ALLOW))
+		auth_check_expire(as);
 	login_close(lc);
 	return (as);
 }
