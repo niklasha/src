@@ -711,12 +711,16 @@ vionet_rx_event(int fd, short event, void *arg)
 	if (generation == vionet->reset_generation) {
 		if (ret == 1) {
 			/* Notify the driver. */
-			dev->isr |= 1;
+			__atomic_fetch_or(&dev->isr, 1, __ATOMIC_SEQ_CST);
+			__atomic_fetch_or(&dev->isr_unsent, 1, __ATOMIC_SEQ_CST);
 		} else {
 			/* Need a reset. Something went wrong. */
 			log_warnx("%s: requesting device reset", __func__);
 			dev->status |= DEVICE_NEEDS_RESET;
-			dev->isr |= VIRTIO_CONFIG_ISR_CONFIG_CHANGE;
+			__atomic_fetch_or(&dev->isr,
+			    VIRTIO_CONFIG_ISR_CONFIG_CHANGE, __ATOMIC_SEQ_CST);
+			__atomic_fetch_or(&dev->isr_unsent,
+			    VIRTIO_CONFIG_ISR_CONFIG_CHANGE, __ATOMIC_SEQ_CST);
 			/*
 			 * The bad chain stays at last_avail, so nothing can
 			 * be received until the driver resets the device.
@@ -1305,7 +1309,8 @@ vionet_cfg_write(struct virtio_dev *dev, struct viodev_msg *msg)
 
 			/* Reset device and virtqueues. */
 			dev->driver_feature = 0;
-			dev->isr = 0;
+			__atomic_store_n(&dev->isr, 0, __ATOMIC_SEQ_CST);
+			__atomic_store_n(&dev->isr_unsent, 0, __ATOMIC_SEQ_CST);
 			pci_cfg->config_msix_vector = VIRTIO_MSI_NO_VECTOR;
 			pci_cfg->queue_select = 0;	/* Technically RXQ. */
 			virtio_vq_init(dev, RXQ);
@@ -1457,11 +1462,15 @@ vionet_read(struct virtio_dev *dev, struct viodev_msg *msg, int *deassert)
 		data = (uint32_t)(-1);
 		break;
 	case VIO1_ISR_BAR_OFFSET:
-		pthread_rwlock_wrlock(&lock);
-		data = dev->isr;
-		dev->isr = 0;
+		/*
+		 * Read and clear without the device lock.  The rx and tx
+		 * threads hold it as readers while they move packets, for
+		 * up to hundreds of microseconds under load, and the guest
+		 * vCPU waits for this reply on every interrupt.  isr is
+		 * only ever changed with atomic operations.
+		 */
+		data = __atomic_exchange_n(&dev->isr, 0, __ATOMIC_SEQ_CST);
 		*deassert = 1;
-		pthread_rwlock_unlock(&lock);
 		break;
 	default:
 		log_debug("%s: no handler for reg 0x%04x", __func__, reg);
@@ -1658,12 +1667,16 @@ read_pipe_tx(int fd, short event, void *arg)
 	if (generation == vionet->reset_generation) {
 		if (ret == 1) {
 			/* Notify the driver. */
-			dev->isr |= 1;
+			__atomic_fetch_or(&dev->isr, 1, __ATOMIC_SEQ_CST);
+			__atomic_fetch_or(&dev->isr_unsent, 1, __ATOMIC_SEQ_CST);
 		} else {
 			/* Need a reset. Something went wrong. */
 			log_warnx("%s: requesting device reset", __func__);
 			dev->status |= DEVICE_NEEDS_RESET;
-			dev->isr |= VIRTIO_CONFIG_ISR_CONFIG_CHANGE;
+			__atomic_fetch_or(&dev->isr,
+			    VIRTIO_CONFIG_ISR_CONFIG_CHANGE, __ATOMIC_SEQ_CST);
+			__atomic_fetch_or(&dev->isr_unsent,
+			    VIRTIO_CONFIG_ISR_CONFIG_CHANGE, __ATOMIC_SEQ_CST);
 		}
 		raise_irq = 1;
 	}
@@ -1721,11 +1734,12 @@ vionet_assert_irq(struct virtio_dev *dev, uint16_t vq_idx)
 	 * thread clears isr, so the check holds until the assert is
 	 * queued.  With MSI-X the driver does not read the ISR (virtio
 	 * 1.x: it should not for queue interrupts), so isr stays set and
-	 * only a raise made stale by a reset is dropped.
+	 * only a raise made stale by a reset is dropped.  When the vm
+	 * process keeps a shadow of the ISR (the usual case), its ISR reads
+	 * never get here and isr stays set until a reset: every raise is
+	 * then sent and the vm process drops the ones it has reported.
 	 */
-	pthread_rwlock_rdlock(&lock);
-	pending = (dev->isr != 0);
-	pthread_rwlock_unlock(&lock);
+	pending = (__atomic_load_n(&dev->isr, __ATOMIC_SEQ_CST) != 0);
 	if (!pending)
 		return;
 
@@ -1735,6 +1749,18 @@ vionet_assert_irq(struct virtio_dev *dev, uint16_t vq_idx)
 	msg.vq_idx = vq_idx;
 	msg.type = VIODEV_MSG_KICK;
 	msg.state = INTR_STATE_ASSERT;
+	if (dev->isr_shadowed) {
+		/*
+		 * The VM process keeps the ISR the guest reads: send it the
+		 * bits set since the last assert.  With a shadow the guest's
+		 * ISR reads do not come here, so isr above stays set until
+		 * a reset, and every raise is sent; the VM process drops an
+		 * INTx assert with nothing left to report.
+		 */
+		msg.data = __atomic_exchange_n(&dev->isr_unsent, 0,
+		    __ATOMIC_SEQ_CST);
+		msg.data_valid = 1;
+	}
 
 	ret = imsg_compose_event2(&dev->async_iev, IMSG_DEVOP_MSG, 0, 0, -1,
 	    &msg, sizeof(msg), ev_base_main);
