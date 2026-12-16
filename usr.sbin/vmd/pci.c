@@ -501,6 +501,24 @@ pci_deassert_irq(uint8_t id)
 		vcpu_deassert_irq(current_vm->vm_fd, 0, dev->pd_irq);
 }
 
+/* Returns 1 if the device interrupts on its INTx line (no MSI/MSI-X). */
+int
+pci_irq_legacy(uint8_t id)
+{
+	struct pci_dev *dev;
+	int legacy;
+
+	if (id >= pci.pci_dev_ct)
+		return (0);
+	dev = &pci.pci_devices[id];
+
+	pthread_mutex_lock(&dev->pd_mtx);
+	legacy = !pci_msix_enabled(dev) && !pci_msi_enabled(dev);
+	pthread_mutex_unlock(&dev->pd_mtx);
+
+	return (legacy);
+}
+
 static void
 pci_msix_drain(struct pci_dev *dev)
 {

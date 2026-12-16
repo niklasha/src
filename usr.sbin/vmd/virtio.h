@@ -382,6 +382,21 @@ struct virtio_dev {
 
 	uint8_t		isr;			/* isr status register [rw] */
 	uint8_t		status;			/* device status register [rw] */
+
+	/*
+	 * ISR shadow for the device processes that use it (vionet, vioblk).
+	 * The device process sends the isr bits it sets along with each
+	 * assert on its async channel, and the VM process answers the guest's
+	 * ISR read from isr_shadow, without a round trip to the device.
+	 * isr_resets counts device resets the VM process has passed on but
+	 * the device has not yet answered with its reset deassert; an assert
+	 * that arrives meanwhile was sent before the reset and is dropped.
+	 */
+	int		isr_shadowed;		/* [r] */
+	uint8_t		isr_shadow;		/* VM process [isr_mtx] */
+	uint32_t	isr_resets;		/* VM process [isr_mtx] */
+	pthread_mutex_t	isr_mtx;		/* VM process */
+	uint8_t		isr_unsent;		/* device process: bits to send */
 	uint64_t	device_feature;		/* device features [r] */
 	uint64_t 	driver_feature;		/* driver features [rw] */
 
