@@ -30,6 +30,7 @@
 #include <arpa/inet.h>
 
 #include <errno.h>
+#include <ifaddrs.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +42,10 @@
 
 int	 priv_dispatch_parent(int, struct privsep_proc *, struct imsg *);
 void	 priv_run(struct privsep *, struct privsep_proc *, void *);
+static int priv_islocal6(const struct sockaddr_in6 *,
+	    const struct sockaddr_in6 *, const struct local_prefix *);
+static void priv_ifclean(struct vmd *, const char *,
+	    const struct sockaddr *);
 
 static struct privsep_proc procs[] = {
 	{ "parent",	PROC_PARENT,	priv_dispatch_parent }
@@ -103,6 +108,8 @@ priv_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	case IMSG_VMDOP_PRIV_IFGROUP:
 	case IMSG_VMDOP_PRIV_IFADDR:
 	case IMSG_VMDOP_PRIV_IFADDR6:
+	case IMSG_VMDOP_PRIV_IFRESET:
+	case IMSG_VMDOP_PRIV_IFDEL:
 		vmop_ifreq_read(imsg, &vfr);
 
 		/* We should not get malicious requests from the parent */
@@ -146,6 +153,29 @@ priv_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		if (ioctl(env->vmd_sock_fd, SIOCBRDGADD, &ifbr) == -1 &&
 		    errno != EEXIST)
 			log_warn("SIOCBRDGADD");
+		break;
+	case IMSG_VMDOP_PRIV_IFDEL:
+		if (priv_getiftype(vfr.vfr_value, type, NULL) == -1 ||
+		    strcmp(type, "tap") != 0)
+			fatalx("%s: rejected to delete interface: %s",
+			    __func__, vfr.vfr_value);
+
+		/*
+		 * Detach the tap(4) from a switch it is not configured
+		 * for.  Only a run of vmd before this one can have put
+		 * it there, so failure (it is no member) is the norm.
+		 */
+		strlcpy(ifbr.ifbr_name, vfr.vfr_name,
+		    sizeof(ifbr.ifbr_name));
+		strlcpy(ifbr.ifbr_ifsname, vfr.vfr_value,
+		    sizeof(ifbr.ifbr_ifsname));
+		if (ioctl(env->vmd_sock_fd, SIOCBRDGDEL, &ifbr) == 0)
+			log_info("removed stale member %s from %s",
+			    vfr.vfr_value, vfr.vfr_name);
+		break;
+	case IMSG_VMDOP_PRIV_IFRESET:
+		/* Remove local addresses an earlier vmd run left behind */
+		priv_ifclean(env, vfr.vfr_name, NULL);
 		break;
 	case IMSG_VMDOP_PRIV_IFEXISTS:
 		/* Determine if bridge exists */
@@ -198,6 +228,10 @@ priv_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		memcpy(&ifra.ifra_mask, &vfr.vfr_mask,
 		    sizeof(ifra.ifra_mask));
 
+		/* A stale copy on another tap(4) would block the address */
+		priv_ifclean(env, vfr.vfr_name,
+		    (struct sockaddr *)&vfr.vfr_addr);
+
 		if (ioctl(env->vmd_sock_fd, SIOCAIFADDR, &ifra) == -1)
 			log_warn("SIOCAIFADDR");
 		break;
@@ -220,6 +254,10 @@ priv_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 
 		in6_ifra.ifra_lifetime.ia6t_vltime = ND6_INFINITE_LIFETIME;
 		in6_ifra.ifra_lifetime.ia6t_pltime = ND6_INFINITE_LIFETIME;
+
+		/* A stale copy on another tap(4) would block the address */
+		priv_ifclean(env, vfr.vfr_name,
+		    (struct sockaddr *)&vfr.vfr_addr);
 
 		if (ioctl(env->vmd_sock_fd6, SIOCDIFADDR_IN6, &in6_ifra) == -1 &&
 		    errno != EADDRNOTAVAIL)
@@ -310,6 +348,140 @@ priv_validgroup(const char *name)
 }
 
 /*
+ * Is this one of vmd's local inet6 addresses: inside the configured
+ * local prefix, or a ULA /96 (the default prefix is random per run, so
+ * an address from an earlier run need not match today's prefix).
+ */
+static int
+priv_islocal6(const struct sockaddr_in6 *sin6,
+    const struct sockaddr_in6 *mask6, const struct local_prefix *lp)
+{
+	const uint8_t	*a = sin6->sin6_addr.s6_addr;
+	const uint8_t	*m = lp->lp_mask6.s6_addr;
+	const uint8_t	*p = lp->lp_in6.s6_addr;
+	int		 i;
+
+	for (i = 0; i < 16; i++)
+		if ((a[i] & m[i]) != (p[i] & m[i]))
+			break;
+	if (i == 16)
+		return (1);
+
+	if ((a[0] & 0xfe) != 0xfc || mask6 == NULL)
+		return (0);
+	for (i = 0; i < 16; i++)
+		if (mask6->sin6_addr.s6_addr[i] != (i < 12 ? 0xff : 0))
+			return (0);
+	return (1);
+}
+
+/*
+ * A tap(4) keeps its addresses when the vmd that configured it goes
+ * away, and the next vmd may hand it to another VM.  Clean up what
+ * such an earlier run left behind:
+ * - addr == NULL: remove all local addresses from ifname, the tap(4)
+ *   that a VM is about to get.
+ * - otherwise: remove addr from every tap(4) except ifname, so that
+ *   the address can be added to ifname.
+ */
+static void
+priv_ifclean(struct vmd *env, const char *ifname, const struct sockaddr *addr)
+{
+	struct local_prefix		*lp = &env->vmd_cfg.cfg_localprefix;
+	const struct sockaddr_in	*want4 = NULL;
+	const struct sockaddr_in6	*want6 = NULL;
+	struct ifaddrs			*ifap, *ifa;
+	struct ifreq			 ifr;
+	struct in6_ifreq		 ifr6;
+	struct sockaddr_in		*sin;
+	struct sockaddr_in6		*sin6;
+	char				 type[IF_NAMESIZE];
+	char				 name[INET6_ADDRSTRLEN];
+
+	if (addr != NULL) {
+		if (addr->sa_family == AF_INET)
+			want4 = (const struct sockaddr_in *)addr;
+		else if (addr->sa_family == AF_INET6)
+			want6 = (const struct sockaddr_in6 *)addr;
+		else
+			return;
+	}
+
+	if (getifaddrs(&ifap) == -1) {
+		log_warn("%s: getifaddrs", __func__);
+		return;
+	}
+
+	for (ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+		if (ifa->ifa_addr == NULL)
+			continue;
+		if (addr == NULL) {
+			if (strcmp(ifa->ifa_name, ifname) != 0)
+				continue;
+		} else if (strcmp(ifa->ifa_name, ifname) == 0 ||
+		    priv_getiftype(ifa->ifa_name, type, NULL) == -1 ||
+		    strcmp(type, "tap") != 0)
+			continue;
+
+		switch (ifa->ifa_addr->sa_family) {
+		case AF_INET:
+			sin = (struct sockaddr_in *)ifa->ifa_addr;
+			if (want6 != NULL)
+				continue;
+			if (want4 != NULL) {
+				if (sin->sin_addr.s_addr !=
+				    want4->sin_addr.s_addr)
+					continue;
+			} else if ((sin->sin_addr.s_addr &
+			    lp->lp_mask.s_addr) != lp->lp_in.s_addr)
+				continue;
+
+			inet_ntop(AF_INET, &sin->sin_addr, name, sizeof(name));
+			memset(&ifr, 0, sizeof(ifr));
+			strlcpy(ifr.ifr_name, ifa->ifa_name,
+			    sizeof(ifr.ifr_name));
+			memcpy(&ifr.ifr_addr, sin, sizeof(*sin));
+			if (ioctl(env->vmd_sock_fd, SIOCDIFADDR, &ifr) == -1)
+				log_warn("%s: SIOCDIFADDR %s %s", __func__,
+				    ifa->ifa_name, name);
+			else
+				log_info("removed stale address %s from %s",
+				    name, ifa->ifa_name);
+			break;
+		case AF_INET6:
+			sin6 = (struct sockaddr_in6 *)ifa->ifa_addr;
+			if (want4 != NULL)
+				continue;
+			if (want6 != NULL) {
+				if (!IN6_ARE_ADDR_EQUAL(&sin6->sin6_addr,
+				    &want6->sin6_addr))
+					continue;
+			} else if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) ||
+			    !priv_islocal6(sin6,
+			    (struct sockaddr_in6 *)ifa->ifa_netmask, lp))
+				continue;
+
+			inet_ntop(AF_INET6, &sin6->sin6_addr, name,
+			    sizeof(name));
+			memset(&ifr6, 0, sizeof(ifr6));
+			strlcpy(ifr6.ifr_name, ifa->ifa_name,
+			    sizeof(ifr6.ifr_name));
+			memcpy(&ifr6.ifr_addr, sin6, sizeof(*sin6));
+			if (ioctl(env->vmd_sock_fd6, SIOCDIFADDR_IN6,
+			    &ifr6) == -1)
+				log_warn("%s: SIOCDIFADDR_IN6 %s %s", __func__,
+				    ifa->ifa_name, name);
+			else
+				log_info("removed stale address %s from %s",
+				    name, ifa->ifa_name);
+			break;
+		}
+	}
+
+	freeifaddrs(ifap);
+}
+
+/*
  * Called from the Parent process to setup vm interface(s)
  * - ensure the interface has the description set (tracking purposes)
  * - if interface is to be attached to a switch, attach it
@@ -329,6 +501,7 @@ vm_priv_ifconfig(struct privsep *ps, struct vmd_vm *vm)
 	struct vmd		*env = ps->ps_env;
 	struct vmd_if		*vif;
 	struct vmd_switch	*vsw;
+	struct vmd_switch	*osw;
 	unsigned int		 i;
 	struct vmop_ifreq	 vfr, vfbr;
 	struct sockaddr_in	*sin4;
@@ -355,10 +528,32 @@ vm_priv_ifconfig(struct privsep *ps, struct vmd_vm *vm)
 		proc_compose(ps, PROC_PRIV, IMSG_VMDOP_PRIV_IFDESCR,
 		    &vfr, sizeof(vfr));
 
+		/*
+		 * Clear what an earlier vmd run may have left on this
+		 * tap(4): local addresses, and membership of a switch
+		 * other than the one it is configured for.
+		 */
+		proc_compose(ps, PROC_PRIV, IMSG_VMDOP_PRIV_IFRESET,
+		    &vfr, sizeof(vfr));
+
 		/* set default rdomain */
 		vfr.vfr_id = getrtable();
 
 		vsw = switch_getbyname(vif->vif_switch);
+
+		TAILQ_FOREACH(osw, env->vmd_switches, sw_entry) {
+			if (osw == vsw || osw->sw_ifname[0] == '\0')
+				continue;
+			memset(&vfbr, 0, sizeof(vfbr));
+			if (strlcpy(vfbr.vfr_name, osw->sw_ifname,
+			    sizeof(vfbr.vfr_name)) >= sizeof(vfbr.vfr_name))
+				continue;
+			if (strlcpy(vfbr.vfr_value, vif->vif_name,
+			    sizeof(vfbr.vfr_value)) >= sizeof(vfbr.vfr_value))
+				return (-1);
+			proc_compose(ps, PROC_PRIV, IMSG_VMDOP_PRIV_IFDEL,
+			    &vfbr, sizeof(vfbr));
+		}
 
 		/* Check if switch should exist */
 		if (vsw == NULL && vif->vif_switch != NULL)
