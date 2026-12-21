@@ -66,6 +66,10 @@ void	 start_vm_batch(int, short, void*);
 static inline void vm_terminate(struct vmd_vm *, const char *);
 static void vm_restart(struct privsep *, struct vmd_vm *);
 static const char *vm_start_errstr(int);
+static void vmd_stop_vms(int);
+static void vmd_stop_vm(struct vmd_vm *);
+static void vmd_stop_check(void);
+static void vmd_stop_timeout(int, short, void *);
 
 /*
  * M3b: the dedicated root launcher PROC_VIOFS.  PROC_PARENT no longer
@@ -110,6 +114,19 @@ static struct privsep_proc viofs_peers[] = {
 enum privsep_procid privsep_process;
 
 struct event staggered_start_timer;
+
+/*
+ * The first SIGTERM or SIGINT stops vmd gracefully: every running vm is
+ * asked to shut down, as by "vmctl stop", and vmd exits once all of them
+ * have stopped.  The vm process gives a guest VMMCI_TIMEOUT_SHORT (3 s)
+ * to acknowledge and then VMMCI_TIMEOUT_LONG (120 s) to stop before it
+ * powers the guest off; vmd forces whatever is left after
+ * VMD_STOP_TIMEOUT, or at once at a second signal.  rc.d/vmd waits a
+ * little longer than that before it kills vmd.
+ */
+#define VMD_STOP_TIMEOUT	130
+static int		 vmd_stopping;
+static struct event	 vmd_stop_timer;
 
 /* For the privileged process */
 static struct privsep_proc *proc_priv = &procs[0];
@@ -180,6 +197,13 @@ vmd_dispatch_control(int fd, struct privsep_proc *p, struct imsg *imsg)
 		vmop_create_params_read(imsg, &vmc);
 		kernfd = imsg_get_fd(imsg);
 		vmc.vmc_kernel = kernfd;
+
+		/* vmd is stopping its vms and will exit. */
+		if (vmd_stopping) {
+			res = EBUSY;
+			cmd = IMSG_VMDOP_START_VM_RESPONSE;
+			goto start_failed;
+		}
 
 		/* Try registering our VM in our list of known VMs. */
 		if (vm_register(ps, &vmc, &vm, 0, vmc.vmc_owner.uid)) {
@@ -457,6 +481,7 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 			    vm->vm_params.vmc_name);
 			vm_terminate(vm, __func__);
 			errno = vmr.vmr_result;
+			vmd_stop_check();
 			break;
 		}
 
@@ -465,16 +490,28 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 			log_warn("%s: failed to configure vm",
 			    vm->vm_params.vmc_name);
 			vm_terminate(vm, __func__);
+			vmd_stop_check();
 			break;
 		}
 
 		log_info("started %s (vm %d) successfully, tty %s",
 		    vm->vm_params.vmc_name, vm->vm_vmid, vm->vm_ttyname);
+
+		/* Started while vmd was stopping: stop it again. */
+		if (vmd_stopping)
+			vmd_stop_vm(vm);
 		break;
 	case IMSG_VMDOP_TERMINATE_VM_RESPONSE:
 		vmop_result_read(imsg, &vmr);
 
 		if (vmr.vmr_result) {
+			/* vmd's own stop requests have no control client. */
+			if (peer_id == (uint32_t)-1) {
+				log_debug("%s: stop request for vm id %d "
+				    "failed: %d", __func__, vmr.vmr_id,
+				    vmr.vmr_result);
+				break;
+			}
 			DPRINTF("%s: forwarding TERMINATE VM for vm id %d",
 			    __func__, vmr.vmr_id);
 			proc_compose_imsg(ps, PROC_CONTROL, type, peer_id, -1,
@@ -498,7 +535,7 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 			break;
 		}
 		if (vmr.vmr_result != EAGAIN ||
-		    vm->vm_params.vmc_bootdevice) {
+		    vm->vm_params.vmc_bootdevice || vmd_stopping) {
 			vm_terminate(vm, __func__);
 		} else {
 			/* Stop VM instance but keep the tty open */
@@ -513,6 +550,7 @@ vmd_dispatch_vmm(int fd, struct privsep_proc *p, struct imsg *imsg)
 		    IMSG_VMDOP_TERMINATE_VM_EVENT, peer_id, -1, &vmr,
 		    sizeof(vmr)) == -1)
 			return (-1);
+		vmd_stop_check();
 		break;
 	case IMSG_VMDOP_GET_INFO_VM_DATA:
 		vmop_info_result_read(imsg, &vir);
@@ -1250,11 +1288,101 @@ vmd_sighdlr(int sig, short event, void *arg)
 		break;
 	case SIGTERM:
 	case SIGINT:
-		vmd_shutdown();
+		if (vmd_stopping) {
+			log_warnx("%s: %s while stopping, stopping all vms "
+			    "at once", __func__, strsignal(sig));
+			vmd_shutdown();
+		} else
+			vmd_stop_vms(sig);
 		break;
 	default:
 		fatalx("unexpected signal");
 	}
+}
+
+/*
+ * Ask every running vm to shut down and exit when all have stopped.
+ * No vm is started or restarted from now on.
+ */
+static void
+vmd_stop_vms(int sig)
+{
+	struct vmd_vm	*vm;
+	struct timeval	 tv = { VMD_STOP_TIMEOUT, 0 };
+	unsigned int	 n = 0;
+
+	vmd_stopping = 1;
+	if (evtimer_initialized(&staggered_start_timer))
+		evtimer_del(&staggered_start_timer);
+
+	TAILQ_FOREACH(vm, env->vmd_vms, vm_entry) {
+		vm->vm_state &= ~VM_STATE_WAITING;
+		if (vm->vm_state & VM_STATE_RUNNING)
+			n++;
+	}
+	if (n == 0) {
+		log_info("%s: no vms running", strsignal(sig));
+		vmd_shutdown();
+		return;
+	}
+
+	log_info("%s: stopping %u vm%s, forcing them after %d s or at "
+	    "a second signal", strsignal(sig), n, n == 1 ? "" : "s",
+	    VMD_STOP_TIMEOUT);
+	TAILQ_FOREACH(vm, env->vmd_vms, vm_entry)
+		vmd_stop_vm(vm);
+
+	evtimer_set(&vmd_stop_timer, vmd_stop_timeout, NULL);
+	evtimer_add(&vmd_stop_timer, &tv);
+}
+
+/* Send a running vm the same shutdown request as "vmctl stop". */
+static void
+vmd_stop_vm(struct vmd_vm *vm)
+{
+	struct vmop_id	 vid;
+
+	if (!(vm->vm_state & VM_STATE_RUNNING) ||
+	    (vm->vm_state & VM_STATE_SHUTDOWN))
+		return;
+
+	memset(&vid, 0, sizeof(vid));
+	vid.vid_id = vm->vm_vmid;
+	vid.vid_launchid = vm->vm_params.vmc_launchid;
+	if (proc_compose_imsg(&env->vmd_ps, PROC_VMM,
+	    IMSG_VMDOP_TERMINATE_VM_REQUEST, (uint32_t)-1, -1,
+	    &vid, sizeof(vid)) == -1)
+		log_warn("%s: vm %s", __func__, vm->vm_params.vmc_name);
+}
+
+/* Exit once the last vm has stopped. */
+static void
+vmd_stop_check(void)
+{
+	struct vmd_vm	*vm;
+
+	if (!vmd_stopping)
+		return;
+	TAILQ_FOREACH(vm, env->vmd_vms, vm_entry) {
+		if (vm->vm_state & VM_STATE_RUNNING)
+			return;
+	}
+	log_info("all vms stopped");
+	vmd_shutdown();
+}
+
+static void
+vmd_stop_timeout(int fd, short event, void *arg)
+{
+	struct vmd_vm	*vm;
+
+	TAILQ_FOREACH(vm, env->vmd_vms, vm_entry) {
+		if (vm->vm_state & VM_STATE_RUNNING)
+			log_warnx("vm %s (id %u) did not stop within %d s",
+			    vm->vm_params.vmc_name, vm->vm_vmid,
+			    VMD_STOP_TIMEOUT);
+	}
+	vmd_shutdown();
 }
 
 __dead void
@@ -1643,6 +1771,12 @@ vmd_reload(unsigned int reset, const char *filename)
 	struct vmd_vm		*vm, *next_vm;
 	struct vmd_switch	*vsw;
 	int			 reload = 0;
+
+	if (vmd_stopping) {
+		log_warnx("%s: vmd is stopping its vms, not reloading",
+		    __func__);
+		return (-1);
+	}
 
 	/* Switch back to the default config file */
 	if (filename == NULL || *filename == '\0') {
