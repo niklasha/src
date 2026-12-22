@@ -165,6 +165,7 @@ dispatch_txt(struct dns_rr *rr, struct target *tgt)
 	char buf[4096];
 	char *argv[512];
 	char buf2[512];
+	size_t len;
 	struct target ltgt;
 	struct in6_addr ina;
 	char **ap = argv;
@@ -217,7 +218,8 @@ dispatch_txt(struct dns_rr *rr, struct target *tgt)
 		}
 		if (strcasecmp("a", *ap) == 0) {
 			print_dname(rr->rr_dname, buf2, sizeof(buf2));
-			buf2[strlen(buf2) - 1] = '\0';
+			if ((len = strlen(buf2)) > 0)
+				buf2[len - 1] = '\0';
 			ltgt.dispatch = dispatch_a;
 			lookup_record(T_A, buf2, &ltgt);
 			ltgt.dispatch = dispatch_aaaa;
@@ -251,7 +253,8 @@ dispatch_txt(struct dns_rr *rr, struct target *tgt)
 		}
 		if (strcasecmp("mx", *ap) == 0) {
 			print_dname(rr->rr_dname, buf2, sizeof(buf2));
-			buf2[strlen(buf2) - 1] = '\0';
+			if ((len = strlen(buf2)) > 0)
+				buf2[len - 1] = '\0';
 			ltgt.dispatch = dispatch_mx;
 			lookup_record(T_MX, buf2, &ltgt);
 			continue;
@@ -272,15 +275,17 @@ void
 dispatch_mx(struct dns_rr *rr, struct target *tgt)
 {
 	char buf[512];
+	size_t len;
 	struct target ltgt;
 
 	if (rr->rr_type != T_MX)
 		return;
 
 	print_dname(rr->rr.mx.exchange, buf, sizeof(buf));
-	buf[strlen(buf) - 1] = '\0';
-	if (buf[strlen(buf) - 1] == '.')
-		buf[strlen(buf) - 1] = '\0';
+	if ((len = strlen(buf)) > 0)
+		buf[--len] = '\0';
+	if (len > 0 && buf[len - 1] == '.')
+		buf[len - 1] = '\0';
 
 	ltgt = *tgt;
 	ltgt.dispatch = dispatch_a;
