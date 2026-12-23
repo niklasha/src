@@ -60,6 +60,9 @@
 #include "tree.h"
 #include "dhcpd.h"
 #include "log.h"
+#include "bind.h"
+#include "bindfile.h"
+#include "bound.h"
 #include "sync.h"
 
 
@@ -76,8 +79,6 @@ struct passwd *pw;
 int log_priority;
 int pfpipe[2];
 int gotpipe = 0;
-int syncrecv;
-int syncsend;
 pid_t pfproc_pid = -1;
 char *path_dhcpd_conf = _PATH_DHCPD_CONF;
 char *path_dhcpd_db = _PATH_DHCPD_DB;
@@ -89,12 +90,12 @@ int
 main(int argc, char *argv[])
 {
 	int ch, cftest = 0, udpsockmode = 0;
-	int debug = 0, verbose = 0;
+	int debug = 0, verbose = 0, syncrecv = 0, syncsend = 0;
 	char *sync_iface = NULL;
 	char *sync_baddr = NULL;
 	u_short sync_port = 0;
 	struct servent *ent;
-	struct in_addr udpaddr;
+	struct in_addr syncaddr, udpaddr;
 
 	log_init(1, LOG_DAEMON);	/* log to stderr until daemonized */
 	log_setverbose(1);
@@ -116,6 +117,9 @@ main(int argc, char *argv[])
 			errx(1, "Can't find service \"dhcpd-sync\" in "
 			    "/etc/services");
 		sync_port = ntohs(ent->s_port);
+		/* Nothing is certain if only one of the servers knows it. */
+		if (!syncsend || !syncrecv)
+			errx(1, "-Y and -y have to be used together");
 	}
 
 	udpaddr.s_addr = htonl(INADDR_BROADCAST);
@@ -198,17 +202,22 @@ main(int argc, char *argv[])
 	if (cftest)
 		exit(0);
 
-	db_startup();
+	if (!syncsend)
+		db_startup();
 	if (!udpsockmode || argc > 0)
 		discover_interfaces();
 
-	if (syncsend || syncrecv) {
-		if (sync_init(sync_iface, sync_baddr, sync_port) == -1)
-			err(1, "sync init");
-	}
-
 	log_init(debug, LOG_DAEMON);
 	log_setverbose(verbose);
+
+	/* What is wrong with the lease file has to be in the log. */
+	if (syncsend) {
+		if (sync_init(sync_iface, sync_baddr, sync_port,
+		    &syncaddr) == -1)
+			fatal("cannot share leases");
+		bound_open(path_dhcpd_db, syncaddr);
+		syncing = 1;
+	}
 
 	if (!debug)
 		daemon(0, 0);
@@ -230,6 +239,8 @@ main(int argc, char *argv[])
 		case 0:
 			/* child process. start up table engine */
 			close(pfpipe[1]);
+			if (syncing)
+				bf_close();
 			pftable_handler();
 			/* NOTREACHED */
 			exit(1);
@@ -262,7 +273,10 @@ main(int argc, char *argv[])
 			err(1, "pledge");
 	}
 
-	add_timeout(cur_time + 5, periodic_scan, NULL);
+	if (syncing)
+		bound_start();
+	else
+		add_timeout(cur_time + 5, periodic_scan, NULL);
 	dispatch();
 
 	/* not reached */
@@ -296,6 +310,11 @@ lease_pinged(struct iaddr from, u_int8_t *packet, int length)
 	 */
 	if (!outstanding_pings)
 		return;
+
+	if (syncing) {
+		bound_pinged(from);
+		return;
+	}
 
 	lp = find_lease_by_ip_addr(from);
 

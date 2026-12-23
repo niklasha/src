@@ -573,7 +573,7 @@ parse_warn(char *fmt, ...)
 	va_list list;
 	int i;
 
-	snprintf(fbuf, sizeof(fbuf), "%s line %d: %s", tlname, lexline, mbuf);
+	snprintf(fbuf, sizeof(fbuf), "%s line %d: %s", tlname, lexline, fmt);
 	va_start(list, fmt);
 	vsnprintf(mbuf, sizeof(mbuf), fbuf, list);
 	va_end(list);

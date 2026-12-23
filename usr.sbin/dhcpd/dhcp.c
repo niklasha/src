@@ -56,7 +56,8 @@
 #include "tree.h"
 #include "dhcpd.h"
 #include "log.h"
-#include "sync.h"
+#include "bind.h"
+#include "bound.h"
 
 int outstanding_pings;
 
@@ -103,8 +104,11 @@ dhcp(struct packet *packet, int is_udpsock)
 void
 dhcpdiscover(struct packet *packet)
 {
-	struct lease *lease = find_lease(packet, packet->shared_network, 0);
+	struct lease *lease = NULL;
 	struct host_decl *hp;
+
+	if (!syncing)
+		lease = find_lease(packet, packet->shared_network, 0);
 
 	log_info("DHCPDISCOVER from %s via %s",
 	    print_hw_addr(packet->raw->htype, packet->raw->hlen,
@@ -116,6 +120,11 @@ dhcpdiscover(struct packet *packet)
 	if (!packet->shared_network) {
 		log_info("Packet from unknown subnet: %s",
 		    inet_ntoa(packet->raw->giaddr));
+		return;
+	}
+
+	if (syncing) {
+		bound_discover(packet);
 		return;
 	}
 
@@ -220,7 +229,7 @@ dhcprequest(struct packet *packet)
 
 	/* Find the lease that matches the address requested by the client. */
 
-	if (subnet)
+	if (subnet && !syncing)
 		lease = find_lease(packet, subnet->shared_network, &ours);
 	else
 		lease = NULL;
@@ -305,6 +314,11 @@ dhcprequest(struct packet *packet)
 		}
 	}
 
+	if (syncing) {
+		bound_request(packet, cip);
+		return;
+	}
+
 	/*
 	 * If we found a lease for the client but it's not the one the
 	 * client asked for, don't send it - some other server probably
@@ -360,7 +374,6 @@ dhcprequest(struct packet *packet)
 	    !memcmp(lease->hardware_addr.haddr, packet->raw->chaddr,
 	    packet->raw->hlen)))) {
 		ack_lease(packet, lease, DHCPACK, 0);
-		sync_lease(lease);
 		return;
 	}
 
@@ -373,10 +386,8 @@ dhcprequest(struct packet *packet)
 	 * The thing we probably should not do is to remain silent.
 	 * For now, we'll just assign the lease to the client anyway.
 	 */
-	if (lease) {
+	if (lease)
 		ack_lease(packet, lease, DHCPACK, 0);
-		sync_lease(lease);
-	}
 }
 
 void
@@ -386,6 +397,11 @@ dhcprelease(struct packet *packet)
 	struct lease *lease;
 	struct iaddr cip;
 	int i;
+
+	if (syncing) {
+		bound_release(packet);
+		return;
+	}
 
 	/*
 	 * DHCPRELEASE must not specify address in requested-address
@@ -488,6 +504,11 @@ dhcpdecline(struct packet *packet)
 	struct lease *lease;
 	struct iaddr cip;
 
+	if (syncing) {
+		bound_decline(packet);
+		return;
+	}
+
 	/* DHCPDECLINE must specify address. */
 	if (packet->options[DHO_DHCP_REQUESTED_ADDRESS].len != 4)
 		return;
@@ -571,6 +592,13 @@ dhcpinform(struct packet *packet)
 	free(lease.client_identifier);
 	if (lease.state != NULL)
 		free_lease_state(lease.state, "ack_lease");
+}
+
+void
+nak_client(struct packet *packet, struct iaddr *cip, const char *why)
+{
+	strlcpy(dhcp_message, why, sizeof(dhcp_message));
+	nak_lease(packet, cip);
 }
 
 void
@@ -918,7 +946,7 @@ ack_lease(struct packet *packet, struct lease *lease, unsigned int offer,
 	lt.shared_network = lease->shared_network;
 
 	/* Don't call supersede_lease on a mocked-up lease. */
-	if (lease->flags & (STATIC_LEASE | INFORM_NOLEASE)) {
+	if (lease->flags & (STATIC_LEASE | INFORM_NOLEASE | BOUND_LEASE)) {
 		/* Copy the hardware address into the static lease
 		   structure. */
 		lease->hardware_addr.hlen = packet->raw->hlen;
@@ -1155,6 +1183,9 @@ ack_lease(struct packet *packet, struct lease *lease, unsigned int offer,
 		else
 			offered_lease_time =
 			    state->offered_expiry - cur_time;
+		if (syncing && offered_lease_time > BIND_LEASE)
+			offered_lease_time = BIND_LEASE;
+		state->length = offered_lease_time;
 
 		putULong((unsigned char *)&state->expiry, offered_lease_time);
 		i = DHO_DHCP_LEASE_TIME;
@@ -1266,6 +1297,10 @@ ack_lease(struct packet *packet, struct lease *lease, unsigned int offer,
 		memset(&state->options[i], 0, sizeof(state->options[i]));
 
 	lease->state = state;
+
+	/* A lease has to be recorded before anybody is told. */
+	if (lease->flags & BOUND_LEASE)
+		return;
 
 	/* If this is a DHCPOFFER, ping the lease address before actually
 	   sending the offer. */
