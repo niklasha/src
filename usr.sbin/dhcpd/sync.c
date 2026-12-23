@@ -171,9 +171,12 @@ sync_init(const char *iface, const char *baddr, u_short port)
 	if (bind(syncfd, (struct sockaddr *)&sync_out, sizeof(sync_out)) == -1)
 		goto fail;
 
-	/* Don't use multicast messages */
-	if (iface == NULL)
+	/* Register a unicast listener, but leave send-only sockets alone. */
+	if (iface == NULL) {
+		if (baddr != NULL)
+			add_protocol("sync", syncfd, sync_recv, NULL);
 		return (syncfd);
+	}
 
 	strlcpy(ifnam, iface, sizeof(ifnam));
 	ttl = DHCP_SYNC_MCASTTTL;
