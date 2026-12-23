@@ -58,6 +58,8 @@
 #include "tree.h"
 #include "dhcpd.h"
 #include "log.h"
+#include "bind.h"
+#include "bound.h"
 
 void
 bootp(struct packet *packet)
@@ -70,7 +72,7 @@ bootp(struct packet *packet)
 	struct tree_cache *options[256];
 	struct shared_network *s;
 	struct subnet *subnet = NULL;
-	struct lease *lease;
+	struct lease *lease = NULL;
 	struct iaddr ip_address;
 	int i;
 
@@ -90,7 +92,8 @@ bootp(struct packet *packet)
 	    packet->raw->hlen);
 
 	s = packet->shared_network;
-	lease = find_lease(packet, s, 0);
+	if (!syncing)
+		lease = find_lease(packet, s, 0);
 
 	/*
 	 * Find an IP address in the host_decl that matches the specified
@@ -160,9 +163,10 @@ bootp(struct packet *packet)
 		/*
 		 * If the packet is from a host we don't know and there are no
 		 * dynamic bootp addresses on the network it came in on, drop
-		 * it on the floor.
+		 * it on the floor.  Such a lease does not end, so it can not
+		 * be shared with another server.
 		 */
-		if (!(s->group->dynamic_bootp)) {
+		if (!(s->group->dynamic_bootp) || syncing) {
 lose:
 			log_info("No applicable record for BOOTP host %s via "
 			    "%s", print_hw_addr(packet->raw->htype,
@@ -230,6 +234,9 @@ lose:
 		return;
 	}
 
+	if (syncing && !bound_bootp(packet, ip_address))
+		return;
+
 	/* Set up the outgoing packet... */
 	memset(&outgoing, 0, sizeof outgoing);
 	memset(&raw, 0, sizeof raw);
@@ -266,9 +273,9 @@ lose:
 		if (!options[DHO_SUBNET_MASK]) {
 			options[DHO_SUBNET_MASK] = &netmask_tree;
 			netmask_tree.flags = TC_TEMPORARY;
-			netmask_tree.value = lease->subnet->netmask.iabuf;
-			netmask_tree.len = lease->subnet->netmask.len;
-			netmask_tree.buf_size = lease->subnet->netmask.len;
+			netmask_tree.value = subnet->netmask.iabuf;
+			netmask_tree.len = subnet->netmask.len;
+			netmask_tree.buf_size = subnet->netmask.len;
 			netmask_tree.timeout = -1;
 			netmask_tree.tree = NULL;
 		}

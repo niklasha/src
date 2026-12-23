@@ -105,14 +105,109 @@ readconf(void)
 	return !warnings_occurred;
 }
 
+/* A line that hides the leases that follow, because of a quote in a name? */
+static int
+hides_leases(const char *line, size_t len)
+{
+	static const char *names[] = {
+		"\tclient-hostname \"", "\thostname \""
+	};
+	const char *p;
+	size_t i, n;
+	int quotes = 0;
+
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		n = strlen(names[i]);
+		if (len < n + 2 || strncmp(line, names[i], n) != 0 ||
+		    strncmp(line + len - 2, "\";", 2) != 0)
+			continue;
+		/* A name with a blank has not been written by dhcpd(8). */
+		for (p = line + n; p < line + len - 2; p++) {
+			if (*p <= 32 || *p >= 127)
+				return (0);
+			quotes += *p == '"' || *p == '\\';
+		}
+		return (quotes != 0);
+	}
+	return (0);
+}
+
+/*
+ * Read the lease file, and repair what can be repaired without losing a lease
+ * that somebody has.
+ *
+ * A client may call itself anything.  Older versions have written its name as
+ * it was.  It is only for information, so blank out the names that do harm.
+ *
+ * If the machine stopped when the last lease was written, then a part of it
+ * may be missing, or there are zeroes instead.  Then nobody has got it.
+ */
+static FILE *
+repair_leases(FILE *cfile)
+{
+	FILE *f;
+	char *buf = NULL, *p, *nl, *end, *last = NULL;
+	size_t max, size = 0;
+	int quoted = 0, comment = 0;
+
+	for (max = 65536; ; max *= 2) {
+		if ((buf = realloc(buf, max + 2)) == NULL)
+			fatal("lease file");
+		size += fread(buf + size, 1, max - size, cfile);
+		if (size < max)
+			break;
+	}
+	if (ferror(cfile))
+		fatal("lease file");
+	fclose(cfile);
+	/* One zero, and then something else: only the copy is complete. */
+	if (size > 1 && buf[0] == '\0' && buf[1] != '\0')
+		fatalx("%s is not complete, see SYNCHRONISATION in dhcpd(8)",
+		    path_dhcpd_db);
+	while (size > 0 && buf[size - 1] == '\0')
+		size--;
+	end = buf + size;
+
+	for (p = buf; p < end; p = nl + 1) {
+		if ((nl = memchr(p, '\n', end - p)) == NULL)
+			nl = end;
+		if (hides_leases(p, nl - p))
+			memset(p, ' ', nl - p);
+		max = end - p < 6 ? end - p : 6;
+		if (strncmp(p, "lease ", max) == 0)
+			last = p;
+	}
+	for (p = last; p != NULL && p < end; p++)
+		if (comment)
+			comment = *p != '\n';
+		else if (*p == '"')
+			quoted = !quoted;
+		else if (!quoted && *p == '#')
+			comment = 1;
+		else if (!quoted && *p == '}')
+			break;
+	if (last != NULL && p == end) {
+		log_warnx("%s: the last lease is incomplete", path_dhcpd_db);
+		size = last - buf;
+	}
+	buf[size++] = '\n';		/* it must not be empty */
+
+	/* It is read only once, so the buffer is never freed. */
+	if ((f = fmemopen(buf, size, "r")) == NULL)
+		fatal("lease file");
+	return (f);
+}
+
 /*
  * lease-file :== lease-declarations EOF
  * lease-statments :== <nil>
  *		   | lease-declaration
  *		   | lease-declarations lease-declaration
+ *
+ * The function is called for each of them, in this order.
  */
 void
-read_leases(void)
+read_leases(void (*enter)(struct lease *))
 {
 	FILE *cfile;
 	char *val;
@@ -137,6 +232,7 @@ read_leases(void)
 		log_warnx("Please read the dhcpd.leases manual page if you");
 		fatalx("don't know what to do about this.");
 	}
+	cfile = repair_leases(cfile);
 
 	do {
 		token = next_token(&val, cfile);
@@ -144,12 +240,13 @@ read_leases(void)
 			break;
 		if (token != TOK_LEASE) {
 			log_warnx("Corrupt lease file - possible data loss!");
+			warnings_occurred = 1;
 			skip_to_semi(cfile);
 		} else {
 			struct lease *lease;
 			lease = parse_lease_declaration(cfile);
 			if (lease)
-				enter_lease(lease);
+				enter(lease);
 			else
 				parse_warn("possibly corrupt lease file");
 		}
@@ -1268,6 +1365,7 @@ parse_lease_declaration(FILE *cfile)
 	int len = sizeof addr;
 	int seenmask = 0;
 	int seenbit;
+	int warned;
 	char tbuf[32];
 	static struct lease lease;
 
@@ -1368,8 +1466,18 @@ parse_lease_declaration(FILE *cfile)
 
 			case TOK_HARDWARE:
 				seenbit = 64;
+				/*
+				 * We can not read all types that we write.  It
+				 * is still the lease of somebody.
+				 */
+				warned = warnings_occurred;
+				warnings_occurred = 0;
 				parse_hardware_param(cfile,
 				    &lease.hardware_addr);
+				if (warnings_occurred)
+					memset(&lease.hardware_addr, 0,
+					    sizeof(lease.hardware_addr));
+				warnings_occurred = warned;
 				break;
 
 			case TOK_DYNAMIC_BOOTP:

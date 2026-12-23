@@ -54,27 +54,27 @@
 #include "tree.h"
 #include "dhcpd.h"
 #include "log.h"
-#include "sync.h"
 
 struct subnet *subnets;
-static struct shared_network *shared_networks;
+struct shared_network *shared_networks;
+struct host_decl *hosts;
 static struct hash_table *host_hw_addr_hash;
 static struct hash_table *host_uid_hash;
 static struct hash_table *lease_uid_hash;
 static struct hash_table *lease_ip_addr_hash;
 static struct hash_table *lease_hw_addr_hash;
-static struct lease *dangling_leases;
+struct lease *dangling_leases;
 
 static struct hash_table *vendor_class_hash;
 static struct hash_table *user_class_hash;
-
-extern int syncsend;
 
 void
 enter_host(struct host_decl *hd)
 {
 	struct host_decl *hp = NULL, *np = NULL;
 
+	hd->n_host = hosts;
+	hosts = hd;
 	hd->n_ipaddr = NULL;
 	if (hd->interface.hlen) {
 		if (!host_hw_addr_hash)
@@ -885,8 +885,6 @@ write_leases(void)
 			    (l->flags & ABANDONED_LEASE)) {
 				if (!write_lease(l))
 					fatalx("Can't rewrite lease database");
-				if (syncsend)
-					sync_lease(l);
 			}
 		}
 	}

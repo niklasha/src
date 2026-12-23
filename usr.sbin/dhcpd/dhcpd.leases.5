@@ -156,9 +156,65 @@ abandoned was that the lease file was corrupted, and that the client is
 the machine that responded when the lease was probed,
 causing it to be abandoned.
 In that case, the address is immediately assigned to the client.
+.Ss Shared leases
+If the leases are shared with another server, then the file also has comments
+that begin with the word
+.Dq sync .
+See the section
+.Sx SYNCHRONISATION
+in
+.Xr dhcpd 8 .
+Only these comments are read when
+.Xr dhcpd 8
+is started.
+The declarations around them say the same, for people and for versions of
+.Xr dhcpd 8
+that do not know the comments.
+.Pp
+There is one group of lines for each write to the file:
+.Bl -tag -width Ds
+.It Li # Ic sync begin Ar version generation id
+The first line of the file.
+.It Li # Ic sync lease Ar address version end start avoid mine unsent Xo
+.Ar type mac-address client-identifier hostname
+.Xc
+What the server knows about one address.
+The version is the time when the address was given to this client, and
+.Ar avoid
+the time until which it is abandoned.
+The lease is over at
+.Ar end ,
+or at
+.Ar mine
+if that is later.
+All times are in seconds since the Epoch.
+.It Li # Ic sync state ...
+What the server knows about itself and the other server.
+.It Li # Ic sync commit Ar generation serial length checksum
+The end of the group.
+.El
+.Pp
+Do not change such a file with an editor.
+If a server is to forget its leases, stop it, remove the file, and start it
+again while the other server is running.
+Never remove the files of both servers.
+.Pp
+If the leases are no longer shared, the comments disappear when
+.Xr dhcpd 8
+is started without the
+.Fl Y
+and
+.Fl y
+options.
 .Sh FILES
-.Bl -tag -width Ds -compact
+.Bl -tag -width "/var/db/dhcpd.leases~" -compact
 .It Pa /var/db/dhcpd.leases
+.It Pa /var/db/dhcpd.leases~
+Complete copy of the file while a new one is being written over it, if the
+leases are shared.
+Meanwhile the first byte of the file is zero, which says that only the copy
+counts.
+Otherwise the copy is empty.
 .El
 .Sh SEE ALSO
 .Xr dhcp-options 5 ,

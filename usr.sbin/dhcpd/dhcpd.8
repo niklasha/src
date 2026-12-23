@@ -238,7 +238,8 @@ can be either an IPv4 address for unicast messages
 or a network interface name followed optionally by a colon and a numeric TTL
 value for multicast messages to the group 224.0.1.240.
 If the multicast TTL is not specified, a default value of 1 is used.
-This option can be specified multiple times.
+This option can be specified multiple times, and has to be used together with
+.Fl y .
 See also
 .Sx SYNCHRONISATION
 below.
@@ -251,7 +252,8 @@ The format for
 is the same as for
 .Ar synctarget ,
 above.
-This option can be specified only once.
+This option can be specified only once, and has to be used together with
+.Fl Y .
 See also
 .Sx SYNCHRONISATION
 below.
@@ -400,38 +402,193 @@ A more complete description of the
 file syntax is provided in
 .Xr dhcpd.conf 5 .
 .Sh SYNCHRONISATION
+Two
 .Nm
-supports realtime synchronisation of the lease allocations to
-a number of
-.Nm
-daemons running on multiple machines,
-using the
+daemons on different machines can serve the same networks and share their
+leases, using the
 .Fl Y
 and
 .Fl y
 options.
+They never lease an address to two clients at the same time, whatever
+happens to the messages between them, and if one of them is gone, clients
+can keep their addresses with the help of the other one.
 .Pp
-The following example will accept incoming multicast and unicast
-synchronisation messages, and send outgoing multicast messages through
-the network interface
+The following example is for both servers.
+They find each other with multicast messages on the network interface
 .Ar em0 :
 .Bd -literal -offset indent
 # /usr/sbin/dhcpd -y em0 -Y em0
 .Ed
 .Pp
-The second example will increase the multicast TTL to a value of 2,
-add the unicast targets
-.Ar foo.somewhere.org
-and
-.Ar bar.somewhere.org ,
-and accept incoming unicast messages sent to
-.Ar example.somewhere.org
-only.
+If multicast can not be used, each server needs its own address and that of
+the other one:
 .Bd -literal -offset indent
-# /usr/sbin/dhcpd -y example.somewhere.org -Y em0:2 \e
-	-Y foo.somewhere.org -Y bar.somewhere.org
+# /usr/sbin/dhcpd -y 192.0.2.1 -Y 192.0.2.2
 .Ed
 .Pp
+Every address belongs to one of the servers: the even addresses to one and
+the odd addresses to the other one.
+A client that has an address can renew its lease with either server.
+Only the server to which the address belongs gives it to another client, and
+only after the other server has confirmed, after the lease had ended, that it
+has not extended the lease.
+This has some consequences:
+.Bl -bullet
+.It
+While one of the servers does not answer, new clients only get addresses that
+belong to the other one.
+Each range should have even and odd addresses.
+.It
+A server that has never been in contact with another one does not lease any
+address.
+Do not use
+.Fl Y
+and
+.Fl y
+for a single server.
+.It
+When a server is started, it first compares its lease file with the other
+server, and does not lease any address until that is done.
+If there is no answer, it waits for a minute.
+.It
+No lease is longer than a day, whatever
+.Xr dhcpd.conf 5
+says.
+.It
+An address that has been released by its client is not used for another client
+before the lease would have ended.
+.It
+There is no dynamic assignment of addresses to BOOTP clients.
+.It
+The clocks of both machines have to be right, see
+.Xr ntpd 8 .
+If they differ by more than about 20 seconds, then no address is given to
+another client until they agree again, and a server that is started then
+leaves all clients to the other one.
+If both are started then, the one that is ahead does that.
+.El
+.Pp
+Every client, or its relay, has to reach both servers.
+Both servers have to use the same ranges and the same hosts in
+.Xr dhcpd.conf 5 .
+.Pp
+Hosts with a
+.Ic fixed-address
+statement are always served by both servers, unless the address is inside a
+range.
+Then nobody else gets it, but for the servers it is an address like the others
+there: a host that has no lease only gets it from the server to which it
+belongs.
+.Pp
+Before the address of a host is added to a range, or an address outside the
+ranges is given to another host, wait until the lease of the host has ended.
+It can be longer than a day, and is not in the lease file, if the host got it
+from an older version, or from a server without
+.Fl Y
+and
+.Fl y .
+After such a lease, also wait before the statement of a host with an address
+inside a range is removed or changed.
+A host that uses BOOTP has no lease that ends: switch it off before any of
+that, or let it start with another address.
+When an address is removed from the ranges, do that on both servers, and wait
+for a day before it is given to a host, because a client may still have a lease
+for it.
+.Pp
+Each pair of servers needs a network of its own between them, or a key of its
+own.
+.Ss Lease files
+If the lease file of one server is lost, it can be started with an empty one.
+The servers notice that, and for a day new clients only get addresses that
+belong to the other one, and of these only the ones that were free before.
+Until that day is over new clients depend on the other server, so do not stop
+it for long, and do not replace it.
+Never lose both files at the same time: two servers with empty files look as
+if they had never leased any address.
+.Pp
+Never use a lease file from a backup, or a copy of the file of the other
+server, instead of an empty one.
+A server that finds out that its lease file is an old one or a copy ignores
+the file and starts with an empty one, but it depends on the other server for
+that.
+.Pp
+If one server is gone for good, a new one can take its place with an empty
+lease file, and no change for the server that is left.
+Otherwise the server that is left can be started without
+.Fl Y
+and
+.Fl y
+a day after the other one has been stopped.
+.Pp
+A server that has been out of use while the other one was run like that has
+an old lease file.
+Remove it before both servers are started with
+.Fl Y
+and
+.Fl y
+again, and start the server that has been in use first.
+If the old file has been forgotten, both servers log that they do not know
+each other, and do not lease any address until the right file has been
+removed.
+But they can only notice it if the server that has been in use is running
+with these options already, or is started less than a minute later.
+.Pp
+As long as the lease file can not be written, because the file system is full
+for example, no address is leased.
+After an error of the disk
+.Nm
+has to be started again, see
+.Xr fsync 2 .
+.Pp
+If a clock has been far ahead, then there may be leases that end far in the
+future.
+Their clients can go on using them, but nobody else gets these addresses
+before that time.
+This is logged when
+.Nm
+is started.
+To use them earlier, stop both servers, remove both lease files, and do not
+start the servers again before all leases have really ended.
+.Ss Other versions
+Older versions of
+.Nm
+use different messages, and can not share leases with this one.
+Make sure that the clocks of both machines are right, and replace the older
+version on one server, and then on the other one.
+The first one does not lease any address before the second one has been
+replaced, and until then the second one goes on as before.
+.Pp
+If the lease file of an older version has entries that can not be read, then
+.Nm
+does not start.
+Correct or remove them.
+The log tells which ones, and so does the
+.Fl d
+option.
+The
+.Fl n
+option does not look at the lease file.
+.Pp
+Older versions can read the lease file, too.
+To go back to one, stop both servers before the older version is started on
+any of them, and use it on both.
+If the machine or
+.Nm
+has stopped unexpectedly, or after an error of the disk, start this version
+once more before that, because the lease file may be incomplete.
+The same applies before
+.Nm
+is started without
+.Fl Y
+and
+.Fl y ,
+but then it does not start with an incomplete file.
+This version only logs that the other server runs an older one, and goes on
+leasing addresses.
+Older versions do not compare their leases when they are started, so after
+that an address may be leased to two clients.
+.Ss Authentication
 If the file
 .Pa /var/db/dhcpd.key
 exists,
@@ -444,18 +601,19 @@ For example, to create a secure random key:
 # dd if=/dev/random of=/var/db/dhcpd.key bs=2048 count=1
 .Ed
 .Pp
-The file needs to be copied to all hosts
-sending or receiving synchronisation messages.
-.Pp
-All hosts using synchronisation must use the same configuration in the
-.Pa /etc/dhcpd.conf
-file.
+The file needs to be copied to both servers.
+Without it, anybody on the network between the servers can forge messages.
 .Sh FILES
 .Bl -tag -width "/var/db/dhcpd.leases~  " -compact
 .It Pa /etc/dhcpd.conf
 DHCPD configuration file.
+.It Pa /var/db/dhcpd.key
+Key for synchronisation messages.
 .It Pa /var/db/dhcpd.leases
 DHCPD lease file.
+.It Pa /var/db/dhcpd.leases~
+Copy of the lease file while it is being replaced, if the leases are shared
+with another server.
 .El
 .Sh SEE ALSO
 .Xr pf 4 ,
@@ -463,6 +621,7 @@ DHCPD lease file.
 .Xr dhcpd.leases 5 ,
 .Xr dhcpleased 8 ,
 .Xr dhcrelay 8 ,
+.Xr ntpd 8 ,
 .Xr pxeboot 8
 .Sh STANDARDS
 .Rs
