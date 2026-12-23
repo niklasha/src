@@ -221,6 +221,19 @@ sync_init(const char *iface, const char *baddr, u_short port)
 		goto fail;
 	}
 
+	/*
+	 * Send on the sync interface.  Without this the kernel routes the
+	 * group address, and the default 224/4 reject route to lo0 drops
+	 * every message without an error.
+	 */
+	if (setsockopt(syncfd, IPPROTO_IP, IP_MULTICAST_IF,
+	    &sync_in.sin_addr, sizeof(sync_in.sin_addr)) == -1) {
+		log_warn("failed to set multicast interface %s", ifnam);
+		setsockopt(syncfd, IPPROTO_IP,
+		    IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq));
+		goto fail;
+	}
+
 	if (sync_debug)
 		log_debug("using multicast dhcp sync %smode "
 		    "(ttl %u, group %s, port %d)\n",
