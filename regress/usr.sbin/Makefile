@@ -5,6 +5,7 @@ SUBDIR += arp
 SUBDIR += bgpd
 SUBDIR += btrace
 SUBDIR += dcarpd
+SUBDIR += dhcpd
 SUBDIR += httpd
 SUBDIR += ifstated
 SUBDIR += installboot

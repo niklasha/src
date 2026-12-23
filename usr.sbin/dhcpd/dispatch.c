@@ -65,7 +65,8 @@
 #include "tree.h"
 #include "dhcpd.h"
 #include "log.h"
-#include "sync.h"
+#include "bind.h"
+#include "bound.h"
 
 extern int rdomain;
 
@@ -324,7 +325,10 @@ dispatch(void)
 		 * still a timeout registered, time out the poll
 		 * call then.
 		 */
-		time(&cur_time);
+		if (syncing)
+			bound_now();
+		else
+			time(&cur_time);
 another:
 		if (timeouts) {
 			if (timeouts->when <= cur_time) {
@@ -377,7 +381,10 @@ another:
 		case 0:
 			continue;	/* no packets */
 		}
-		time(&cur_time);
+		if (syncing)
+			bound_now();
+		else
+			time(&cur_time);
 
 		for (l = protocols; l; l = next) {
 			next = l->next;
@@ -421,6 +428,7 @@ got_one(struct protocol *l)
 			interfaces_invalidated = 1;
 			close(l->fd);
 			remove_protocol(l);
+			bound_interface(ip);
 			free(ip);
 		}
 		return;
@@ -587,6 +595,16 @@ cancel_timeout(void (*where)(void *), void *what)
 		}
 		t = q;
 	}
+}
+
+/* The clock has been set, so all timeouts move with it. */
+void
+step_timeouts(time_t step)
+{
+	struct dhcpd_timeout *t;
+
+	for (t = timeouts; t; t = t->next)
+		t->when += step;
 }
 
 /* Add a protocol to the list of protocols... */

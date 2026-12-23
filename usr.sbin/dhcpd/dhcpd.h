@@ -130,6 +130,7 @@ struct lease {
 #define MS_NULL_TERMINATION	8
 #define ABANDONED_LEASE		16
 #define INFORM_NOLEASE		32
+#define BOUND_LEASE		64	/* see bound.h */
 
 	struct lease_state *state;
 	u_int8_t releasing;
@@ -139,6 +140,7 @@ struct lease_state {
 	struct interface_info *ip;
 
 	time_t offered_expiry;
+	time_t length;			/* what the client is told */
 
 	struct tree_cache *options[OPTIONS_LEN];
 	u_int32_t expiry, renewal, rebind;
@@ -207,6 +209,7 @@ struct group {
 /* A dhcp host declaration structure. */
 struct host_decl {
 	struct host_decl *n_ipaddr;
+	struct host_decl *n_host;	/* the list of all */
 	char *name;
 	struct hardware interface;
 	struct tree_cache *fixed_addr;
@@ -341,7 +344,7 @@ int	peek_token(char **, FILE *);
 
 /* confpars.c */
 int	 readconf(void);
-void	 read_leases(void);
+void	 read_leases(void (*)(struct lease *));
 int	 parse_statement(FILE *, struct group *, int, struct host_decl *, int);
 void	 parse_allow_deny(FILE *, struct group *, int);
 void	 skip_to_semi(FILE *);
@@ -387,6 +390,7 @@ void dhcprelease(struct packet *);
 void dhcpdecline(struct packet *);
 void dhcpinform(struct packet *);
 void nak_lease(struct packet *, struct iaddr *cip);
+void nak_client(struct packet *, struct iaddr *cip, const char *);
 void ack_lease(struct packet *, struct lease *, unsigned int, time_t);
 void dhcp_reply(struct lease *);
 struct lease *find_lease(struct packet *, struct shared_network *, int *);
@@ -397,6 +401,9 @@ struct lease *mockup_lease(struct packet *, struct shared_network *,
 void bootp(struct packet *);
 
 /* memory.c */
+extern struct shared_network *shared_networks;
+extern struct lease *dangling_leases;
+extern struct host_decl *hosts;
 void enter_host(struct host_decl *);
 struct host_decl *find_hosts_by_haddr(int, unsigned char *, int);
 struct host_decl *find_hosts_by_uid(unsigned char *, int);
@@ -451,6 +458,7 @@ int locate_network(struct packet *);
 void got_one(struct protocol *);
 void add_timeout(time_t, void (*)(void *), void *);
 void cancel_timeout(void (*)(void *), void *);
+void step_timeouts(time_t);
 void add_protocol (char *, int, void (*)(struct protocol *), void *);
 void remove_protocol(struct protocol *);
 

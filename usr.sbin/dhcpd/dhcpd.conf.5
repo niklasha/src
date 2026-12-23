@@ -408,6 +408,7 @@ The
 .Ic dynamic-bootp
 flag may be specified if addresses in the specified range may be dynamically
 assigned to BOOTP clients as well as DHCP clients.
+It is ignored if the leases are shared with another server.
 When specifying a single address,
 .Ar high-address
 can be omitted.
@@ -549,6 +550,10 @@ if the client requesting the lease asks for a specific expiration time:
 .Pp
 .D1 Ic max-lease-time Ar time ;
 .Pp
+If the leases are shared with another server, see
+.Xr dhcpd 8 ,
+then no lease is longer than 86400 seconds, a day.
+.Pp
 The
 .Ic hardware
 statement allows a
@@ -645,6 +650,13 @@ and may therefore not be used with the
 .Fl ACL
 table options of
 .Xr dhcpd 8 .
+This does not apply to an address inside a range if two servers share their
+leases, see
+.Sx SYNCHRONISATION
+in
+.Xr dhcpd 8 .
+But a host that uses BOOTP does not renew its lease, and is removed from the
+table of leased addresses a day after it has booted.
 .Pp
 The
 .Ic dynamic-bootp-lease-cutoff

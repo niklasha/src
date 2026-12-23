@@ -30,9 +30,13 @@
 
 #include <openssl/hmac.h>
 
+#include <endian.h>
 #include <errno.h>
 #include <netdb.h>
 #include <sha1.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
 #include <unistd.h>
@@ -41,6 +45,8 @@
 #include "tree.h"
 #include "dhcpd.h"
 #include "log.h"
+#include "bind.h"
+#include "bound.h"
 #include "sync.h"
 
 int sync_debug;
@@ -53,16 +59,27 @@ struct sockaddr_in sync_in;
 struct sockaddr_in sync_out;
 static char *sync_key;
 
+/* The message that is being made. */
+static u_int8_t	 sync_buf[DHCP_SYNC_MAXSIZE];
+static size_t	 sync_len;
+
 struct sync_host {
 	LIST_ENTRY(sync_host)	h_entry;
 
 	char			*h_name;
 	struct sockaddr_in	sh_addr;
+	time_t			h_failed;
 };
 LIST_HEAD(synchosts, sync_host) sync_hosts = LIST_HEAD_INITIALIZER(sync_hosts);
 
+static int	 sync_complain(time_t *);
+static int	 sync_num(u_int64_t, int64_t *);
+static int	 sync_recv_hello(const u_int8_t *, size_t, struct in_addr);
+static int	 sync_recv_server(const u_int8_t *, size_t, int *);
+static int	 sync_recv_binding(const u_int8_t *, size_t, int);
+static void	 sync_sendto(struct sockaddr_in *, const char *, time_t *);
+static void	 sync_add(const void *, size_t);
 void	 sync_recv(struct protocol *);
-void	 sync_send(struct iovec *, int);
 
 int
 sync_addhost(const char *name, u_short port)
@@ -112,11 +129,13 @@ sync_addhost(const char *name, u_short port)
 	return (0);
 }
 
+/* Returns the address that this server has for the other one in *me. */
 int
-sync_init(const char *iface, const char *baddr, u_short port)
+sync_init(const char *iface, const char *baddr, u_short port,
+    struct in_addr *me)
 {
 	int one = 1;
-	u_int8_t ttl;
+	u_int8_t ttl, loop = 0;
 	struct ifreq ifr;
 	struct ip_mreq mreq;
 	struct sockaddr_in *addr;
@@ -134,8 +153,8 @@ sync_init(const char *iface, const char *baddr, u_short port)
 			if (iface == NULL)
 				iface = baddr;
 			else if (iface != NULL && strcmp(baddr, iface) != 0) {
-				fprintf(stderr, "multicast interface does "
-				    "not match");
+				log_warnx("multicast interface does not "
+				    "match");
 				return (-1);
 			}
 		}
@@ -171,10 +190,10 @@ sync_init(const char *iface, const char *baddr, u_short port)
 	if (bind(syncfd, (struct sockaddr *)&sync_out, sizeof(sync_out)) == -1)
 		goto fail;
 
-	/* Register a unicast listener, but leave send-only sockets alone. */
+	/* Register a unicast listener. */
 	if (iface == NULL) {
-		if (baddr != NULL)
-			add_protocol("sync", syncfd, sync_recv, NULL);
+		*me = ina;
+		add_protocol("sync", syncfd, sync_recv, NULL);
 		return (syncfd);
 	}
 
@@ -184,8 +203,8 @@ sync_init(const char *iface, const char *baddr, u_short port)
 		*ttlstr++ = '\0';
 		ttl = (u_int8_t)strtonum(ttlstr, 1, UINT8_MAX, &errstr);
 		if (errstr) {
-			fprintf(stderr, "invalid multicast ttl %s: %s",
-			    ttlstr, errstr);
+			log_warnx("invalid multicast ttl %s: %s", ttlstr,
+			    errstr);
 			goto fail;
 		}
 	}
@@ -201,6 +220,7 @@ sync_init(const char *iface, const char *baddr, u_short port)
 	sync_in.sin_len = sizeof(sync_in);
 	sync_in.sin_addr.s_addr = addr->sin_addr.s_addr;
 	sync_in.sin_port = htons(port);
+	*me = sync_in.sin_addr;
 
 	memset(&mreq, 0, sizeof(mreq));
 	sync_out.sin_addr.s_addr = inet_addr(DHCP_SYNC_MCASTADDR);
@@ -234,6 +254,10 @@ sync_init(const char *iface, const char *baddr, u_short port)
 		goto fail;
 	}
 
+	/* I know what I have sent. */
+	(void)setsockopt(syncfd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop,
+	    sizeof(loop));
+
 	if (sync_debug)
 		log_debug("using multicast dhcp sync %smode "
 		    "(ttl %u, group %s, port %d)\n",
@@ -249,21 +273,117 @@ sync_init(const char *iface, const char *baddr, u_short port)
 	return (-1);
 }
 
+/* A reason to complain, but not every time. */
+static int
+sync_complain(time_t *last)
+{
+	if (*last != 0 && cur_time >= *last && cur_time - *last < 600)
+		return (0);
+	*last = cur_time;
+	return (1);
+}
+
+/* No number is as large as that. */
+static int
+sync_num(u_int64_t net, int64_t *v)
+{
+	u_int64_t n = betoh64(net);
+
+	if (n > INT64_MAX / 4)
+		return (0);
+	*v = n;
+	return (1);
+}
+
+static int
+sync_recv_hello(const u_int8_t *p, size_t len, struct in_addr from)
+{
+	struct dhcp_synctlv_hello sl;
+	struct bind_hello h;
+
+	if (len < sizeof(sl))
+		return (0);
+	memcpy(&sl, p, sizeof(sl));
+	memset(&h, 0, sizeof(h));
+	h.half = sl.sl_half;
+	h.flags = sl.sl_flags;
+	h.from = betoh64(sl.sl_from);
+	h.run = betoh64(sl.sl_run);
+	h.to = betoh64(sl.sl_to);
+	h.to_run = betoh64(sl.sl_to_run);
+	h.peer = betoh64(sl.sl_peer);
+	if (h.half > BIND_NOHALF || !sync_num(sl.sl_serial, &h.serial) ||
+	    !sync_num(sl.sl_x, &h.x) || !sync_num(sl.sl_echo, &h.echo) ||
+	    !sync_num(sl.sl_seen, &h.seen))
+		return (0);
+	bound_hello(&h, from);
+	return (1);
+}
+
+static int
+sync_recv_server(const u_int8_t *p, size_t len, int *server)
+{
+	struct dhcp_synctlv_server sv;
+	int64_t serial;
+
+	if (len < sizeof(sv))
+		return (0);
+	memcpy(&sv, p, sizeof(sv));
+	if (!sync_num(sv.sv_serial, &serial))
+		return (0);
+	*server = bound_server(betoh64(sv.sv_from), betoh64(sv.sv_run),
+	    serial);
+	return (1);
+}
+
+static int
+sync_recv_binding(const u_int8_t *p, size_t len, int server)
+{
+	struct dhcp_synctlv_binding sb;
+	struct binding b;
+	char name[256];
+
+	if (len < sizeof(sb))
+		return (0);
+	memcpy(&sb, p, sizeof(sb));
+	p += sizeof(sb);
+	len -= sizeof(sb);
+	memset(&b, 0, sizeof(b));
+	if (sb.sb_hlen > sizeof(b.cli.haddr) || sb.sb_idlen > len ||
+	    len - sb.sb_idlen >= sizeof(name) ||
+	    !sync_num(sb.sb_ver, &b.ver) || !sync_num(sb.sb_end, &b.end) ||
+	    !sync_num(sb.sb_starts, &b.starts) ||
+	    !sync_num(sb.sb_avoid, &b.avoid))
+		return (0);
+	if (b.ver != BIND_NEVER && b.ver != BIND_CLASH) {
+		b.cli.htype = sb.sb_htype;
+		b.cli.hlen = sb.sb_hlen;
+		memcpy(b.cli.haddr, sb.sb_haddr, sb.sb_hlen);
+		b.cli.idlen = sb.sb_idlen;
+		memcpy(b.cli.id, p, sb.sb_idlen);
+		bind_name(&b.cli);
+	}
+	memcpy(name, p + sb.sb_idlen, len - sb.sb_idlen);
+	name[len - sb.sb_idlen] = '\0';
+	bound_binding(server, ntohl(sb.sb_addr), &b, name, sb.sb_want);
+	return (1);
+}
+
 void
 sync_recv(struct protocol *protocol)
 {
+	static time_t old, bad;
 	struct dhcp_synchdr *hdr;
 	struct sockaddr_in addr;
-	struct dhcp_synctlv_hdr *tlv;
-	struct dhcp_synctlv_lease *lv;
-	struct lease	*lease;
+	struct dhcp_synctlv_hdr tlv;
 	u_int8_t buf[DHCP_SYNC_MAXSIZE];
 	u_int8_t hmac[2][DHCP_SYNC_HMAC_LEN];
-	struct lease l, *lp;
 	u_int8_t *p;
 	socklen_t addr_len;
 	ssize_t len;
+	size_t left, tlen;
 	u_int hmac_len;
+	int ok = 1, server = 0;
 
 	memset(&addr, 0, sizeof(addr));
 	memset(buf, 0, sizeof(buf));
@@ -272,215 +392,197 @@ sync_recv(struct protocol *protocol)
 	if ((len = recvfrom(syncfd, buf, sizeof(buf), 0,
 	    (struct sockaddr *)&addr, &addr_len)) < 1)
 		return;
-	if (addr.sin_addr.s_addr != htonl(INADDR_ANY) &&
-	    bcmp(&sync_in.sin_addr, &addr.sin_addr,
-	    sizeof(addr.sin_addr)) == 0)
-		return;
 
 	/* Ignore invalid or truncated packets */
 	hdr = (struct dhcp_synchdr *)buf;
-	if (len < sizeof(struct dhcp_synchdr) ||
-	    hdr->sh_version != DHCP_SYNC_VERSION ||
-	    hdr->sh_af != AF_INET ||
-	    len < ntohs(hdr->sh_length))
+	if (len < sizeof(struct dhcp_synchdr) || hdr->sh_af != AF_INET ||
+	    len < ntohs(hdr->sh_length) ||
+	    ntohs(hdr->sh_length) < sizeof(struct dhcp_synchdr))
 		goto trunc;
+	if (hdr->sh_version != DHCP_SYNC_VERSION) {
+		if (sync_complain(&old))
+			log_warnx("%s runs another version of dhcpd, the "
+			    "leases can not be shared until both run the "
+			    "same, see dhcpd(8)",
+			    inet_ntoa(addr.sin_addr));
+		return;
+	}
 	len = ntohs(hdr->sh_length);
 
 	/* Compute and validate HMAC */
 	memcpy(hmac[0], hdr->sh_hmac, DHCP_SYNC_HMAC_LEN);
 	explicit_bzero(hdr->sh_hmac, DHCP_SYNC_HMAC_LEN);
-	HMAC(EVP_sha1(), sync_key, strlen(sync_key), buf, len,
-	    hmac[1], &hmac_len);
-	if (bcmp(hmac[0], hmac[1], DHCP_SYNC_HMAC_LEN) != 0)
-		goto trunc;
+	if (HMAC(EVP_sha1(), sync_key, strlen(sync_key), buf, len,
+	    hmac[1], &hmac_len) == NULL ||
+	    timingsafe_bcmp(hmac[0], hmac[1], DHCP_SYNC_HMAC_LEN) != 0) {
+		if (sync_complain(&bad))
+			log_warnx("a message from %s was not made with the "
+			    "key in %s", inet_ntoa(addr.sin_addr),
+			    DHCP_SYNC_KEY);
+		return;
+	}
 
 	if (sync_debug)
 		log_info("%s(sync): received packet of %d bytes\n",
 		    inet_ntoa(addr.sin_addr), (int)len);
 
-	p = (u_int8_t *)(hdr + 1);
-	while (len) {
-		tlv = (struct dhcp_synctlv_hdr *)p;
-
-		if (len < sizeof(struct dhcp_synctlv_hdr) ||
-		    len < ntohs(tlv->st_length))
-			goto trunc;
-
-		switch (ntohs(tlv->st_type)) {
-		case DHCP_SYNC_LEASE:
-			lv = (struct dhcp_synctlv_lease *)tlv;
-			if (sizeof(*lv) > ntohs(tlv->st_length))
-				goto trunc;
-			lease = find_lease_by_hw_addr(
-			    lv->lv_hardware_addr.haddr,
-			    lv->lv_hardware_addr.hlen);
-			if (lease == NULL)
-				lease = find_lease_by_ip_addr(lv->lv_ip_addr);
-
-			lp = &l;
-			memset(lp, 0, sizeof(*lp));
-			lp->timestamp = ntohl(lv->lv_timestamp);
-			lp->starts = ntohl(lv->lv_starts);
-			lp->ends = ntohl(lv->lv_ends);
-			memcpy(&lp->ip_addr, &lv->lv_ip_addr,
-			    sizeof(lp->ip_addr));
-			memcpy(&lp->hardware_addr, &lv->lv_hardware_addr,
-			    sizeof(lp->hardware_addr));
-			log_debug("DHCP_SYNC_LEASE from %s for hw %s -> ip %s, "
-			    "start %lld, end %lld",
-			    inet_ntoa(addr.sin_addr),
-			    print_hw_addr(lp->hardware_addr.htype,
-			    lp->hardware_addr.hlen, lp->hardware_addr.haddr),
-			    piaddr(lp->ip_addr),
-			    (long long)lp->starts, (long long)lp->ends);
-			/* now whack the lease in there */
-			if (lease == NULL) {
-				enter_lease(lp);
-				write_leases();
-			}
-			else if (lease->ends < lp->ends)
-				supersede_lease(lease, lp, 1);
-			else if (lease->ends > lp->ends)
-				/*
-				 * our partner sent us a lease
-				 * that is older than what we have,
-				 * so re-educate them with what we
-				 * know is newer.
-				 */
-				sync_lease(lease);
+	p = buf + sizeof(*hdr);
+	for (left = len - sizeof(*hdr); ok && left >= sizeof(tlv);
+	    left -= tlen) {
+		memcpy(&tlv, p, sizeof(tlv));
+		tlen = ntohs(tlv.st_length);
+		if (tlen < sizeof(tlv) || tlen > left) {
+			ok = 0;
 			break;
+		}
+		switch (ntohs(tlv.st_type)) {
 		case DHCP_SYNC_END:
 			goto done;
-		default:
-			printf("invalid type: %d\n", ntohs(tlv->st_type));
-			goto trunc;
+		case DHCP_SYNC_HELLO:
+			ok = sync_recv_hello(p, tlen, addr.sin_addr);
+			break;
+		case DHCP_SYNC_SERVER:
+			ok = sync_recv_server(p, tlen, &server);
+			break;
+		case DHCP_SYNC_BINDING:
+			if (server != 0)
+				ok = sync_recv_binding(p, tlen, server);
+			break;
 		}
-		len -= ntohs(tlv->st_length);
-		p = ((u_int8_t *)tlv) + ntohs(tlv->st_length);
+		p += tlen;
 	}
-
  done:
-	return;
-
+	bound_flush();
+	if (ok)
+		return;
  trunc:
 	if (sync_debug)
 		log_info("%s(sync): truncated or invalid packet\n",
 		    inet_ntoa(addr.sin_addr));
 }
 
-void
-sync_send(struct iovec *iov, int iovlen)
+/* "failed" is when it has been logged that nothing can be sent there. */
+static void
+sync_sendto(struct sockaddr_in *sin, const char *name, time_t *failed)
 {
-	struct sync_host *shost;
-	struct msghdr msg;
-
-	if (syncfd == -1)
-		return;
-
-	/* setup buffer */
-	memset(&msg, 0, sizeof(msg));
-	msg.msg_iov = iov;
-	msg.msg_iovlen = iovlen;
-
-	if (sendmcast) {
-		if (sync_debug)
-			log_info("sending multicast sync message\n");
-		msg.msg_name = &sync_out;
-		msg.msg_namelen = sizeof(sync_out);
-		if (sendmsg(syncfd, &msg, 0) == -1)
-			log_warn("sending multicast sync message failed");
-	}
-
-	LIST_FOREACH(shost, &sync_hosts, h_entry) {
-		if (sync_debug)
-			log_info("sending sync message to %s (%s)\n",
-			    shost->h_name, inet_ntoa(shost->sh_addr.sin_addr));
-		msg.msg_name = &shost->sh_addr;
-		msg.msg_namelen = sizeof(shost->sh_addr);
-		if (sendmsg(syncfd, &msg, 0) == -1)
-			log_warn("sending sync message failed");
-	}
+	if (sync_debug)
+		log_info("sending sync message to %s (%s)\n", name,
+		    inet_ntoa(sin->sin_addr));
+	if (sendto(syncfd, sync_buf, sync_len, 0, (struct sockaddr *)sin,
+	    sizeof(*sin)) == -1 && sync_complain(failed))
+		log_warn("sending a sync message to %s failed", name);
 }
 
-void
-sync_lease(struct lease *lease)
+static void
+sync_add(const void *p, size_t len)
 {
-	struct iovec iov[4];
+	memcpy(sync_buf + sync_len, p, len);
+	sync_len += len;
+}
+
+/* Send what has been put into the buffer. */
+void
+sync_flush(void)
+{
+	static time_t failed;
+	struct sync_host *shost;
 	struct dhcp_synchdr hdr;
-	struct dhcp_synctlv_lease lv;
 	struct dhcp_synctlv_hdr end;
-	char pad[DHCP_ALIGNBYTES];
-	u_int16_t leaselen, padlen;
-	int i = 0;
-	HMAC_CTX *ctx;
+	u_int8_t hmac[DHCP_SYNC_HMAC_LEN];
 	u_int hmac_len;
 
-	if (sync_key == NULL)
+	if (sync_len == 0)
 		return;
-
-	memset(&hdr, 0, sizeof(hdr));
-	memset(&lv, 0, sizeof(lv));
-	memset(&pad, 0, sizeof(pad));
-
-	if ((ctx = HMAC_CTX_new()) == NULL)
-		goto bad;
-	if (!HMAC_Init_ex(ctx, sync_key, strlen(sync_key), EVP_sha1(), NULL))
-		goto bad;
-
-	leaselen = sizeof(lv);
-	padlen = DHCP_ALIGN(leaselen) - leaselen;
-
-	/* Add DHCP sync packet header */
-	hdr.sh_version = DHCP_SYNC_VERSION;
-	hdr.sh_af = AF_INET;
-	hdr.sh_counter = sync_counter++;
-	hdr.sh_length = htons(sizeof(hdr) + sizeof(lv) + padlen + sizeof(end));
-	iov[i].iov_base = &hdr;
-	iov[i].iov_len = sizeof(hdr);
-	if (!HMAC_Update(ctx, iov[i].iov_base, iov[i].iov_len))
-		goto bad;
-	i++;
-
-	/* Add single DHCP sync address entry */
-	lv.lv_type = htons(DHCP_SYNC_LEASE);
-	lv.lv_length = htons(leaselen + padlen);
-	lv.lv_timestamp = htonl(lease->timestamp);
-	lv.lv_starts = htonl(lease->starts);
-	lv.lv_ends =  htonl(lease->ends);
-	memcpy(&lv.lv_ip_addr, &lease->ip_addr, sizeof(lv.lv_ip_addr));
-	memcpy(&lv.lv_hardware_addr, &lease->hardware_addr,
-	    sizeof(lv.lv_hardware_addr));
-	log_debug("sending DHCP_SYNC_LEASE for hw %s -> ip %s, start %d, "
-	    "end %d", print_hw_addr(lv.lv_hardware_addr.htype,
-	    lv.lv_hardware_addr.hlen, lv.lv_hardware_addr.haddr),
-	    piaddr(lease->ip_addr), ntohl(lv.lv_starts), ntohl(lv.lv_ends));
-	iov[i].iov_base = &lv;
-	iov[i].iov_len = sizeof(lv);
-	if (!HMAC_Update(ctx, iov[i].iov_base, iov[i].iov_len))
-		goto bad;
-	i++;
-
-	iov[i].iov_base = pad;
-	iov[i].iov_len = padlen;
-	if (!HMAC_Update(ctx, iov[i].iov_base, iov[i].iov_len))
-		goto bad;
-	i++;
 
 	/* Add end marker */
 	end.st_type = htons(DHCP_SYNC_END);
 	end.st_length = htons(sizeof(end));
-	iov[i].iov_base = &end;
-	iov[i].iov_len = sizeof(end);
-	if (!HMAC_Update(ctx, iov[i].iov_base, iov[i].iov_len))
-		goto bad;
-	i++;
+	sync_add(&end, sizeof(end));
 
-	if (!HMAC_Final(ctx, hdr.sh_hmac, &hmac_len))
-		goto bad;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.sh_version = DHCP_SYNC_VERSION;
+	hdr.sh_af = AF_INET;
+	hdr.sh_counter = htonl(sync_counter++);
+	hdr.sh_length = htons(sync_len);
+	memcpy(sync_buf, &hdr, sizeof(hdr));
+	if (HMAC(EVP_sha1(), sync_key, strlen(sync_key), sync_buf, sync_len,
+	    hmac, &hmac_len) == NULL)
+		log_warnx("cannot sign a sync message");
+	else {
+		memcpy(sync_buf + offsetof(struct dhcp_synchdr, sh_hmac),
+		    hmac, sizeof(hmac));
+		if (sendmcast)
+			sync_sendto(&sync_out, "the sync interface", &failed);
+		LIST_FOREACH(shost, &sync_hosts, h_entry)
+			sync_sendto(&shost->sh_addr, shost->h_name,
+			    &shost->h_failed);
+	}
+	sync_len = 0;
+}
 
-	/* Send message to the target hosts */
-	sync_send(iov, i);
+void
+sync_hello(const struct bind_hello *h)
+{
+	struct dhcp_synctlv_hello sl;
 
- bad:
-	HMAC_CTX_free(ctx);
+	sync_flush();
+	memset(&sl, 0, sizeof(sl));
+	sl.sl_type = htons(DHCP_SYNC_HELLO);
+	sl.sl_length = htons(sizeof(sl));
+	sl.sl_half = h->half;
+	sl.sl_flags = h->flags;
+	sl.sl_from = htobe64(h->from);
+	sl.sl_run = htobe64(h->run);
+	sl.sl_serial = htobe64(h->serial);
+	sl.sl_x = htobe64(h->x);
+	sl.sl_to = htobe64(h->to);
+	sl.sl_to_run = htobe64(h->to_run);
+	sl.sl_echo = htobe64(h->echo);
+	sl.sl_peer = htobe64(h->peer);
+	sl.sl_seen = htobe64(h->seen);
+	sync_len = sizeof(struct dhcp_synchdr);
+	sync_add(&sl, sizeof(sl));
+	sync_flush();
+}
+
+/* The caller calls sync_flush() after the last one. */
+void
+sync_binding(const struct bindsrv *s, u_int32_t addr, const struct binding *b,
+    const char *name, int want)
+{
+	struct dhcp_synctlv_server sv;
+	struct dhcp_synctlv_binding sb;
+	size_t len, namelen = name != NULL ? strnlen(name, 255) : 0;
+
+	len = sizeof(sb) + b->cli.idlen + namelen;
+	if (sync_len + len + sizeof(struct dhcp_synctlv_hdr) >
+	    sizeof(sync_buf))
+		sync_flush();
+	if (sync_len == 0) {
+		memset(&sv, 0, sizeof(sv));
+		sv.sv_type = htons(DHCP_SYNC_SERVER);
+		sv.sv_length = htons(sizeof(sv));
+		sv.sv_from = htobe64(s->id);
+		sv.sv_run = htobe64(s->run);
+		sv.sv_serial = htobe64(s->serial);
+		sync_len = sizeof(struct dhcp_synchdr);
+		sync_add(&sv, sizeof(sv));
+	}
+	memset(&sb, 0, sizeof(sb));
+	sb.sb_type = htons(DHCP_SYNC_BINDING);
+	sb.sb_length = htons(len);
+	sb.sb_addr = htonl(addr);
+	sb.sb_ver = htobe64(b->ver);
+	sb.sb_end = htobe64(b->end);
+	sb.sb_starts = htobe64(b->starts);
+	sb.sb_avoid = htobe64(b->avoid);
+	sb.sb_want = want;
+	sb.sb_htype = b->cli.htype;
+	sb.sb_hlen = b->cli.hlen;
+	sb.sb_idlen = b->cli.idlen;
+	memcpy(sb.sb_haddr, b->cli.haddr, sizeof(sb.sb_haddr));
+	sync_add(&sb, sizeof(sb));
+	sync_add(b->cli.id, b->cli.idlen);
+	if (namelen != 0)
+		sync_add(name, namelen);
 }

@@ -58,12 +58,25 @@
 #include "tree.h"
 #include "dhcpd.h"
 #include "log.h"
+#include "bind.h"
+#include "bound.h"
 
 FILE *db_file;
 
 static int counting = 0;
 static int count = 0;
 time_t write_time;
+
+/* A quote in a name would hide the leases that follow. */
+static int
+printable(const char *name)
+{
+	for (; *name != '\0'; name++)
+		if (*name < 33 || *name > 126 || *name == '"' ||
+		    *name == '\\')
+			return (0);
+	return (1);
+}
 
 /*
  * Write the specified lease to the current lease database file.
@@ -74,8 +87,10 @@ write_lease(struct lease *lease)
 	char tbuf[26];	/* "w yyyy/mm/dd hh:mm:ss UTC" */
 	size_t rsltsz;
 	int errors = 0;
-	int i;
 
+	/* Then this is not where they are. */
+	if (syncing)
+		fatalx("write_lease: the leases are shared");
 	if (counting)
 		++count;
 	if (fprintf(db_file, "lease %s {\n", piaddr(lease->ip_addr)) == -1)
@@ -124,28 +139,18 @@ write_lease(struct lease *lease)
 			++errors;
 	}
 
-	if (lease->client_hostname) {
-		for (i = 0; lease->client_hostname[i]; i++)
-			if (lease->client_hostname[i] < 33 ||
-			    lease->client_hostname[i] > 126)
-				goto bad_client_hostname;
+	if (lease->client_hostname && printable(lease->client_hostname)) {
 		if (fprintf(db_file, "\n\tclient-hostname \"%s\";",
 		    lease->client_hostname) == -1)
 			++errors;
 	}
 
-bad_client_hostname:
-	if (lease->hostname) {
-		for (i = 0; lease->hostname[i]; i++)
-			if (lease->hostname[i] < 33 ||
-			    lease->hostname[i] > 126)
-				goto bad_hostname;
+	if (lease->hostname && printable(lease->hostname)) {
 		if (fprintf(db_file, "\n\thostname \"%s\";",
 		    lease->hostname) == -1)
 			++errors;
 	}
 
-bad_hostname:
 	if (fputs("\n}\n", db_file) == EOF)
 		++errors;
 
@@ -203,7 +208,7 @@ db_startup(void)
 		fatalx("Can't fdopen new lease file!");
 
 	/* Read in the existing lease file... */
-	read_leases();
+	read_leases(enter_lease);
 	time(&write_time);
 
 	new_lease_file();
