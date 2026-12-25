@@ -1058,6 +1058,7 @@ gre_input_1(struct gre_tunnel *key, struct mbuf *m,
 
 				if (m0 == NULL)
 					return (NULL);
+				m = m0;
 			}
 		}
 #endif
