@@ -335,6 +335,8 @@ ldapd_auth_classful(char *name, char *password)
 		as = NULL;
 
 	as = auth_verify(as, style, name, lc->lc_class, (char *)NULL);
+	if (as != NULL && (auth_getstate(as) & AUTH_ALLOW))
+		auth_check_expire(as);
 	login_close(lc);
 	return (as != NULL ? auth_close(as) : 0);
 }
