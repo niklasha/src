@@ -257,7 +257,7 @@ limits based on
 .Pa /etc/login.conf .
 When starting the
 .Xr rc 8
-files, the login class
+files or the single-user shell, the login class
 .Dq daemon
 is used.
 When starting a
@@ -265,7 +265,6 @@ When starting a
 the login class
 .Dq default
 is used.
-No resource changes are made when entering single-user mode.
 .Sh FILES
 .Bl -tag -width /etc/rc.securelevel -compact
 .It Pa /dev/console

@@ -585,6 +585,12 @@ f_single_user(void)
 		sigprocmask(SIG_SETMASK, &mask, NULL);
 
 		/*
+		 * Use the same resource limits as for /etc/rc.  The default
+		 * data size limit is too low for fsck of a large file system.
+		 */
+		setprocresources(RESOURCE_RC);
+
+		/*
 		 * Fire off a shell.
 		 * If the default one doesn't work, try the Bourne shell.
 		 */
