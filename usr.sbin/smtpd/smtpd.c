@@ -58,6 +58,8 @@ static void parent_sig_handler(int, short, void *);
 static void forkmda(struct mproc *, uint64_t, struct deliver *);
 static int parent_forward_open(char *, char *, uid_t, gid_t);
 static struct child *child_add(pid_t, int, const char *);
+static int	fork_proc_backend_as(struct passwd *, const char *, const char *,
+		    const char *, int, pid_t *);
 static struct mproc *start_child(int, char **, char *);
 static struct mproc *setup_peer(enum smtp_proc_type, pid_t, int);
 static void setup_peers(struct mproc *, struct mproc *);
@@ -79,11 +81,14 @@ static void	load_pki_keys(void);
 
 static void	fork_filter_processes(void);
 static void	fork_filter_process(const char *, struct filter_proc *);
+static int	fork_table_process(const char *);
+static void	kill_table_process(const char *);
 
 enum child_type {
 	CHILD_DAEMON,
 	CHILD_MDA,
 	CHILD_PROCESSOR,
+	CHILD_TABLE,
 	CHILD_ENQUEUE_OFFLINE,
 };
 
@@ -151,6 +156,7 @@ parent_imsg(struct mproc *p, struct imsg *imsg)
 	struct msg		 m;
 	const void		*data;
 	const char		*username, *password, *cause, *procname;
+	const char		*tablename;
 	uint64_t		 reqid;
 	size_t			 sz;
 	void			*i;
@@ -265,6 +271,20 @@ parent_imsg(struct mproc *p, struct imsg *imsg)
 		m_add_string(p_lka, procname);
 		m_close(p_lka);
 		return;
+
+	case IMSG_LKA_TABLE_FORK:
+		m_msg(&m, imsg);
+		m_get_string(&m, &tablename);
+		m_end(&m);
+
+		if (tablename == NULL)
+			fatalx("parent_imsg: missing table name");
+
+		fd = fork_table_process(tablename);
+		m_create(p_lka, IMSG_LKA_TABLE_FORK, 0, 0, fd);
+		m_add_string(p_lka, tablename);
+		m_close(p_lka);
+		return;
 	}
 
 	fatalx("parent_imsg: unexpected %s imsg from %s",
@@ -292,6 +312,9 @@ parent_shutdown(void)
 	mproc_clear(p_lka);
 	mproc_clear(p_scheduler);
 	mproc_clear(p_queue);
+
+	/* they exit when lka does, unless they hang */
+	kill_table_process(NULL);
 
 	do {
 		pid = waitpid(WAIT_MYPGRP, NULL, 0);
@@ -405,6 +428,12 @@ parent_sig_handler(int sig, short event, void *p)
 					    child->title, cause);
 					parent_shutdown();
 				}
+				break;
+
+			case CHILD_TABLE:
+				if (fail)
+					log_warnx("warn: lost table process: "
+					    "%s %s", child->title, cause);
 				break;
 
 			case CHILD_DAEMON:
@@ -1169,6 +1198,17 @@ int
 fork_proc_backend(const char *key, const char *conf, const char *procname,
     int do_stdout)
 {
+	return (fork_proc_backend_as(NULL, key, conf, procname, do_stdout,
+	    NULL));
+}
+
+/*
+ * Run a backend process, as the given user if there is one.
+ */
+static int
+fork_proc_backend_as(struct passwd *pw, const char *key, const char *conf,
+    const char *procname, int do_stdout, pid_t *pidp)
+{
 	pid_t		pid;
 	int		sp[2];
 	char		path[PATH_MAX];
@@ -1210,6 +1250,12 @@ fork_proc_backend(const char *key, const char *conf, const char *procname,
 		if (closefrom(STDERR_FILENO + 1) == -1)
 			exit(1);
 
+		if (pw != NULL &&
+		    (initgroups(pw->pw_name, pw->pw_gid) ||
+		    setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) ||
+		    setresuid(pw->pw_uid, pw->pw_uid, pw->pw_uid)))
+			_exit(1);
+
 		if (procname == NULL)
 			procname = name;
 
@@ -1219,8 +1265,69 @@ fork_proc_backend(const char *key, const char *conf, const char *procname,
 
 	/* parent process */
 	close(sp[0]);
+	if (pidp != NULL)
+		*pidp = pid;
 
 	return (sp[1]);
+}
+
+/*
+ * lka has lost a table process and wants a new one.  It can not start it
+ * itself, as it has given up the right to run programs.  What to run comes
+ * from our own configuration, and it runs as the same user as the first one
+ * did.  Returns the socket to it, or -1.
+ */
+static int
+fork_table_process(const char *name)
+{
+	struct table	*t;
+	struct passwd	*pw;
+	pid_t		 pid;
+	int		 fd;
+
+	if ((t = table_find(env, name)) == NULL ||
+	    strcmp(t->t_backend->name, "proc") != 0) {
+		log_warnx("warn: table %s has no process", name);
+		return (-1);
+	}
+	if ((pw = getpwnam(SMTPD_USER)) == NULL) {
+		log_warnx("warn: unknown user " SMTPD_USER);
+		return (-1);
+	}
+
+	/* lka has given up on it, but that does not stop one that hangs */
+	kill_table_process(t->t_name);
+
+	fd = fork_proc_backend_as(pw, "table", t->t_config, t->t_name, 1, &pid);
+	if (fd != -1)
+		child_add(pid, CHILD_TABLE, t->t_name);
+	return (fd);
+}
+
+/*
+ * Kill the processes started by the above for one table, or for all.
+ */
+static void
+kill_table_process(const char *name)
+{
+	struct child	*child;
+	void		*iter = NULL;
+
+	while (tree_iter(&children, &iter, NULL, (void **)&child))
+		if (child->type == CHILD_TABLE &&
+		    (name == NULL || strcmp(child->title, name) == 0))
+			kill(child->pid, SIGKILL);
+}
+
+/*
+ * Called in lka: have the parent start a new process.
+ */
+void
+table_proc_fork(struct table *table)
+{
+	m_create(p_parent, IMSG_LKA_TABLE_FORK, 0, 0, -1);
+	m_add_string(p_parent, table->t_name);
+	m_close(p_parent);
 }
 
 struct child *
