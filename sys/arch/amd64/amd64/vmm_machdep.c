@@ -67,6 +67,14 @@ void *l1tf_flush_region;
 #define VMX_EXIT_INFO_COMPLETE				\
     (VMX_EXIT_INFO_HAVE_RIP | VMX_EXIT_INFO_HAVE_REASON)
 
+/*
+ * CR0 bits that a VMX guest must not change in the physical CR0.  Neither VM
+ * entry nor VM exit touches CD and NW.  If a guest could set CD, the host would
+ * run without caches on that CPU, and it would stay so if the vcpu moved to
+ * another CPU before the guest clears CD again.
+ */
+#define VMX_CR0_CACHE_BITS	(CR0_CD | CR0_NW)
+
 void vmx_dump_vmcs_field(uint16_t, const char *);
 int vmm_enabled(void);
 void vmm_activate_machdep(struct device *, int);
@@ -93,6 +101,8 @@ int vcpu_vmx_check_cap(struct vcpu *, uint32_t, uint32_t, int);
 int vcpu_vmx_compute_ctrl(uint64_t, uint16_t, uint32_t, uint32_t, uint32_t *);
 int vmx_get_exit_info(uint64_t *, uint64_t *);
 int vmx_load_pdptes(struct vcpu *);
+int vmx_get_guest_cr0(uint64_t *);
+int vmx_set_guest_cr0(uint64_t);
 enum vmm_action vmx_handle_exit(struct vcpu *);
 enum vmm_action svm_handle_exit(struct vcpu *);
 int svm_vmgexit_sync_host(struct vcpu *);
@@ -1091,7 +1101,7 @@ vcpu_readregs_vmx(struct vcpu *vcpu, uint64_t regmask, int loadvmcs,
 	if (regmask & VM_RWREGS_CRS) {
 		crs[VCPU_REGS_CR2] = vcpu->vc_gueststate.vg_cr2;
 		crs[VCPU_REGS_XCR0] = vcpu->vc_gueststate.vg_xcr0;
-		if (vmread(VMCS_GUEST_IA32_CR0, &crs[VCPU_REGS_CR0]))
+		if (vmx_get_guest_cr0(&crs[VCPU_REGS_CR0]))
 			goto errout;
 		if (vmread(VMCS_GUEST_IA32_CR3, &crs[VCPU_REGS_CR3]))
 			goto errout;
@@ -1372,7 +1382,7 @@ vcpu_writeregs_vmx(struct vcpu *vcpu, uint64_t regmask, int loadvmcs,
 
 	if (regmask & VM_RWREGS_CRS) {
 		vcpu->vc_gueststate.vg_xcr0 = crs[VCPU_REGS_XCR0];
-		if (vmwrite(VMCS_GUEST_IA32_CR0, crs[VCPU_REGS_CR0]))
+		if (vmx_set_guest_cr0(crs[VCPU_REGS_CR0]))
 			goto errout;
 		if (vmwrite(VMCS_GUEST_IA32_CR3, crs[VCPU_REGS_CR3]))
 			goto errout;
@@ -2547,7 +2557,7 @@ vcpu_reset_regs_vmx(struct vcpu *vcpu, struct vcpu_reg_state *vrs)
 		goto exit;
 	}
 
-	if (vmwrite(VMCS_CR0_MASK, CR0_NE)) {
+	if (vmwrite(VMCS_CR0_MASK, CR0_NE | VMX_CR0_CACHE_BITS)) {
 		DPRINTF("%s: error setting guest CR0 mask\n", __func__);
 		ret = EINVAL;
 		goto exit;
@@ -2584,7 +2594,6 @@ vcpu_reset_regs_vmx(struct vcpu *vcpu, struct vcpu_reg_state *vrs)
 	if (rcr4() & CR4_CET)
 		vmx_setmsrbrw(vcpu, MSR_S_CET);
 
-	/* XXX CR0 shadow */
 	/* XXX CR4 shadow */
 
 	/* xcr0 power on default sets bit 0 (x87 state) */
@@ -5672,6 +5681,62 @@ exit:
 }
 
 /*
+ * vmx_get_guest_cr0
+ *
+ * Read the guest's CR0 from the current VMCS.  CD and NW come from the read
+ * shadow, which holds what the guest wrote last; the guest-state field has
+ * the values of the physical CPU.
+ *
+ * Parameters:
+ *  cr0: receives the CR0 value as the guest sees it, except for NE, which is
+ *   returned as it is in the guest-state field
+ *
+ * Return values:
+ *  0: if successful
+ *  1: if the VMCS could not be read
+ */
+int
+vmx_get_guest_cr0(uint64_t *cr0)
+{
+	uint64_t shadow;
+
+	if (vmread(VMCS_GUEST_IA32_CR0, cr0))
+		return (1);
+	if (vmread(VMCS_CR0_READ_SHADOW, &shadow))
+		return (1);
+
+	*cr0 = (*cr0 & ~(uint64_t)VMX_CR0_CACHE_BITS) |
+	    (shadow & VMX_CR0_CACHE_BITS);
+
+	return (0);
+}
+
+/*
+ * vmx_set_guest_cr0
+ *
+ * Set the guest's CR0 in the current VMCS.  CD and NW only go to the read
+ * shadow, where the guest finds them again.  NE is always set for the hardware
+ * and always clear in the shadow, so that a write without NE that does not
+ * change CD or NW does not exit.
+ *
+ * Parameters:
+ *  cr0: the new CR0 value
+ *
+ * Return values:
+ *  0: if successful
+ *  1: if the VMCS could not be written
+ */
+int
+vmx_set_guest_cr0(uint64_t cr0)
+{
+	if (vmwrite(VMCS_CR0_READ_SHADOW, cr0 & VMX_CR0_CACHE_BITS))
+		return (1);
+
+	return (vmwrite(VMCS_GUEST_IA32_CR0,
+	    (cr0 & ~(uint64_t)VMX_CR0_CACHE_BITS) | CR0_NE));
+}
+
+/*
  * vmx_handle_cr0_write
  *
  * Write handler for CR0. This function ensures valid values are written into
@@ -5693,8 +5758,11 @@ vmx_handle_cr0_write(struct vcpu *vcpu, uint64_t r)
 	struct vmx_invvpid_descriptor vid;
 	uint64_t ectls, oldcr0, cr4, mask;
 
-	/* Check must-be-0 bits */
-	mask = vcpu->vc_vmx_cr0_fixed1;
+	/*
+	 * Check must-be-1 bits, except NE: guests change CD and NW without
+	 * setting NE, and vmx_set_guest_cr0() adds it.
+	 */
+	mask = vcpu->vc_vmx_cr0_fixed1 & ~(uint64_t)CR0_NE;
 	if (~r & mask) {
 		/* Inject #GP, let the guest handle it */
 		DPRINTF("%s: guest set invalid bits in %%cr0. Zeros "
@@ -5704,7 +5772,7 @@ vmx_handle_cr0_write(struct vcpu *vcpu, uint64_t r)
 		return (VMM_ACTION_INJECT);
 	}
 
-	/* Check must-be-1 bits */
+	/* Check must-be-0 bits */
 	mask = vcpu->vc_vmx_cr0_fixed0;
 	if ((r & mask) != mask) {
 		/* Inject #GP, let the guest handle it */
@@ -5741,10 +5809,7 @@ vmx_handle_cr0_write(struct vcpu *vcpu, uint64_t r)
 		return (VMM_ACTION_TERMINATE);
 	}
 
-	/* CR0 must always have NE set */
-	r |= CR0_NE;
-
-	if (vmwrite(VMCS_GUEST_IA32_CR0, r)) {
+	if (vmx_set_guest_cr0(r)) {
 		printf("%s: can't write guest cr0\n", __func__);
 		return (VMM_ACTION_TERMINATE);
 	}
@@ -5755,7 +5820,27 @@ vmx_handle_cr0_write(struct vcpu *vcpu, uint64_t r)
 		if (vcpu->vc_vmx_vpid_enabled) {
 			vid.vid_vpid = vcpu->vc_vpid;
 			vid.vid_addr = 0;
-			invvpid(IA32_VMX_INVVPID_SINGLE_CTX_GLB, &vid);
+			invvpid(IA32_VMX_INVVPID_SINGLE_CTX, &vid);
+		}
+
+		/*
+		 * Long mode ends with paging.  VM entry fails if the
+		 * IA32_VMX_IA32E_MODE_GUEST control says otherwise.
+		 */
+		msr_store =
+		    (struct vmx_msr_store *)vcpu->vc_vmx_msr_exit_save_va;
+		msr_store[VCPU_REGS_EFER].vms_data &= ~EFER_LMA;
+
+		if (vmread(VMCS_ENTRY_CTLS, &ectls)) {
+			printf("%s: can't read entry controls\n", __func__);
+			return (VMM_ACTION_TERMINATE);
+		}
+
+		ectls &= ~IA32_VMX_IA32E_MODE_GUEST;
+
+		if (vmwrite(VMCS_ENTRY_CTLS, ectls)) {
+			printf("%s: can't write entry controls\n", __func__);
+			return (VMM_ACTION_TERMINATE);
 		}
 	} else if (!(oldcr0 & CR0_PG) && (r & CR0_PG)) {
 		/*

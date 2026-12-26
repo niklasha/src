@@ -6,12 +6,15 @@ regress:
 	@echo SKIPPED
 .else
 
-PROGS =			vcpu commit
+PROGS =			vcpu cr0 commit
 WARNINGS =		yes
 
-REGRESS_TARGETS =	run-regress-vcpu
+REGRESS_TARGETS =	run-regress-vcpu run-regress-cr0
 run-regress-vcpu: vcpu
 	${SUDO} ./vcpu
+
+run-regress-cr0: cr0
+	${SUDO} ./cr0
 
 # Not in REGRESS_TARGETS on purpose: while it runs, the host is at the limit
 # of its guest memory and vmm(4) refuses every vm that vmd starts or
