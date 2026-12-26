@@ -51,9 +51,7 @@ task_init(struct task *t, struct session *s, int immediate, void *carg,
 	if (s->itt == 0xffffffff || s->itt == 0)
 		s->itt = 1;
 	t->itt = s->itt++; /* XXX we could do better here */
-	t->cmdseqnum = s->cmdseqnum;
-	if (!immediate)
-		s->cmdseqnum++;
+	t->immediate = immediate;
 }
 
 void
@@ -75,9 +73,26 @@ task_pdu_add(struct task *t, struct pdu *p)
 {
 	struct iscsi_pdu *ipdu;
 
-	/* fixup the pdu by setting the itt and seqnum if needed */
+	/* fixup the pdu by setting the itt, the CmdSN is set on transmit */
 	ipdu = pdu_getbuf(p, NULL, PDU_HEADER);
 	ipdu->itt = ntohl(t->itt);
+
+	TAILQ_INSERT_TAIL(&t->sendq, p, entry);
+}
+
+/*
+ * Set the CmdSN of a pdu which is about to be sent on a connection.
+ * This can not be done any earlier.  The first non-immediate command after
+ * the leading login has to use the CmdSN of that login (RFC 7143, 11.12.8).
+ * If a task got its number while it was waiting for a connection, then the
+ * login uses a higher one and the target does not accept the task.
+ */
+void
+task_pdu_cmdsn(struct task *t, struct session *s, struct pdu *p)
+{
+	struct iscsi_pdu *ipdu;
+
+	ipdu = pdu_getbuf(p, NULL, PDU_HEADER);
 	switch (ISCSI_PDU_OPCODE(ipdu->opcode)) {
 	case ISCSI_OP_I_NOP:
 	case ISCSI_OP_SCSI_REQUEST:
@@ -85,11 +100,11 @@ task_pdu_add(struct task *t, struct pdu *p)
 	case ISCSI_OP_LOGIN_REQUEST:
 	case ISCSI_OP_TEXT_REQUEST:
 	case ISCSI_OP_LOGOUT_REQUEST:
-		ipdu->cmdsn = ntohl(t->cmdseqnum);
+		ipdu->cmdsn = htonl(s->cmdseqnum);
+		if (!t->immediate)
+			s->cmdseqnum++;
 		break;
 	}
-
-	TAILQ_INSERT_TAIL(&t->sendq, p, entry);
 }
 
 void

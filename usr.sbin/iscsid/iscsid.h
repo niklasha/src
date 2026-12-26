@@ -291,8 +291,8 @@ struct task {
 	void			*callarg;
 	void	(*callback)(struct connection *, void *, struct pdu *);
 	void	(*failback)(void *);
-	u_int32_t		 cmdseqnum;
 	u_int32_t		 itt;
+	int			 immediate;
 	u_int8_t		 pending;
 };
 
@@ -401,6 +401,7 @@ void	task_init(struct task *, struct session *, int, void *,
 	    void (*)(void *));
 void	taskq_cleanup(struct taskq *);
 void	task_pdu_add(struct task *, struct pdu *);
+void	task_pdu_cmdsn(struct task *, struct session *, struct pdu *);
 void	task_pdu_cb(struct connection *, struct pdu *);
 
 void	vscsi_open(char *);

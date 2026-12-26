@@ -235,6 +235,7 @@ conn_task_schedule(struct connection *c)
 	for (p = TAILQ_FIRST(&t->sendq); p != NULL; p = np) {
 		np = TAILQ_NEXT(p, entry);
 		TAILQ_REMOVE(&t->sendq, p, entry);
+		task_pdu_cmdsn(t, c->session, p);
 		conn_pdu_write(c, p);
 	}
 	if (t->callback == NULL) {

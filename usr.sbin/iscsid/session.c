@@ -386,6 +386,9 @@ sess_do_reinstatement(struct session *s, struct sessev *sev)
 		}
 	}
 
+	/* sess_do_start() did reset the params, use the ones of this login */
+	iscsi_merge_sess_params(&s->active, &s->mine, &s->his);
+
 	return SESS_LOGGED_IN;
 }
 
