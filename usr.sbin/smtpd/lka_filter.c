@@ -77,6 +77,9 @@ struct filter_session {
 	enum filter_phase	phase;
 };
 
+/* a filter could not be decided, see filter_table_match() */
+static int	filter_no_answer;
+
 static struct filter_exec {
 	enum filter_phase	phase;
 	const char	       *phase_name;
@@ -752,6 +755,7 @@ filter_protocol_internal(struct filter_session *fs, uint64_t *token, uint64_t re
 		return;	/* deferred response */
 	}
 
+	filter_no_answer = 0;
 	if (filter_execs[fs->phase].func(fs, filter, reqid, param)) {
 		if (filter->config->rewrite) {
 			log_trace(TRACE_FILTERS, "%016"PRIx64" filters protocol phase=%s, "
@@ -809,6 +813,12 @@ filter_protocol_internal(struct filter_session *fs, uint64_t *token, uint64_t re
 			filter_result_reject(reqid, filter->config->reject);
 			return;
 		}
+	} else if (filter_no_answer) {
+		log_warnx("warn: filter %s: no answer from a table, "
+		    "failing temporarily", filter->name);
+		filter_result_reject(reqid, fs->phase == FILTER_CONNECT ?
+		    "421 Temporary failure" : "451 Temporary failure");
+		return;
 	}
 
 	log_trace(TRACE_FILTERS, "%016"PRIx64" filters protocol phase=%s, "
@@ -1038,83 +1048,84 @@ filter_result_disconnect(uint64_t reqid, const char *message)
 
 /* below is code for builtin filters */
 
+/*
+ * Does the key match, or not match, the table?  If a table process that
+ * should know has no answer, there is no telling what the filter should do:
+ * note that and say no, so that the other conditions are still tried.
+ */
+static int
+filter_table_match(struct table *table, enum table_service kind,
+    const char *key, int not)
+{
+	int	ret;
+
+	if ((ret = table_match(table, kind, key)) == -1 &&
+	    strcmp(table->t_backend->name, "proc") == 0 &&
+	    table_check_service(table, kind)) {
+		filter_no_answer = 1;
+		return 0;
+	}
+	return not < 0 ? ret <= 0 : ret > 0;
+}
+
 static int
 filter_check_rdns_table(struct filter *filter, enum table_service kind, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->rdns_table == NULL)
 		return 0;
-	
-	if (table_match(filter->config->rdns_table, kind, key) > 0)
-		ret = 1;
 
-	return filter->config->not_rdns_table < 0 ? !ret : ret;
+	return filter_table_match(filter->config->rdns_table, kind, key,
+	    filter->config->not_rdns_table);
 }
 
 static int
 filter_check_rdns_regex(struct filter *filter, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->rdns_regex == NULL)
 		return 0;
 
-	if (table_match(filter->config->rdns_regex, K_REGEX, key) > 0)
-		ret = 1;
-	return filter->config->not_rdns_regex < 0 ? !ret : ret;
+	return filter_table_match(filter->config->rdns_regex, K_REGEX, key,
+	    filter->config->not_rdns_regex);
 }
 
 static int
 filter_check_src_table(struct filter *filter, enum table_service kind, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->src_table == NULL)
 		return 0;
 
-	if (table_match(filter->config->src_table, kind, key) > 0)
-		ret = 1;
-	return filter->config->not_src_table < 0 ? !ret : ret;
+	return filter_table_match(filter->config->src_table, kind, key,
+	    filter->config->not_src_table);
 }
 
 static int
 filter_check_src_regex(struct filter *filter, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->src_regex == NULL)
 		return 0;
 
-	if (table_match(filter->config->src_regex, K_REGEX, key) > 0)
-		ret = 1;
-	return filter->config->not_src_regex < 0 ? !ret : ret;
+	return filter_table_match(filter->config->src_regex, K_REGEX, key,
+	    filter->config->not_src_regex);
 }
 
 static int
 filter_check_helo_table(struct filter *filter, enum table_service kind, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->helo_table == NULL)
 		return 0;
 
-	if (table_match(filter->config->helo_table, kind, key) > 0)
-		ret = 1;
-	return filter->config->not_helo_table < 0 ? !ret : ret;
+	return filter_table_match(filter->config->helo_table, kind, key,
+	    filter->config->not_helo_table);
 }
 
 static int
 filter_check_helo_regex(struct filter *filter, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->helo_regex == NULL)
 		return 0;
 
-	if (table_match(filter->config->helo_regex, K_REGEX, key) > 0)
-		ret = 1;
-	return filter->config->not_helo_regex < 0 ? !ret : ret;
+	return filter_table_match(filter->config->helo_regex, K_REGEX, key,
+	    filter->config->not_helo_regex);
 }
 
 static int
@@ -1133,81 +1144,68 @@ filter_check_auth(struct filter *filter, const char *username)
 static int
 filter_check_auth_table(struct filter *filter, enum table_service kind, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->auth_table == NULL)
 		return 0;
-	
-	if (key && table_match(filter->config->auth_table, kind, key) > 0)
-		ret = 1;
 
-	return filter->config->not_auth_table < 0 ? !ret : ret;
+	if (key == NULL)
+		return filter->config->not_auth_table < 0;
+
+	return filter_table_match(filter->config->auth_table, kind, key,
+	    filter->config->not_auth_table);
 }
 
 static int
 filter_check_auth_regex(struct filter *filter, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->auth_regex == NULL)
 		return 0;
 
-	if (key && table_match(filter->config->auth_regex, K_REGEX, key) > 0)
-		ret = 1;
-	return filter->config->not_auth_regex < 0 ? !ret : ret;
+	if (key == NULL)
+		return filter->config->not_auth_regex < 0;
+
+	return filter_table_match(filter->config->auth_regex, K_REGEX, key,
+	    filter->config->not_auth_regex);
 }
 
 
 static int
 filter_check_mail_from_table(struct filter *filter, enum table_service kind, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->mail_from_table == NULL)
 		return 0;
 
-	if (table_match(filter->config->mail_from_table, kind, key) > 0)
-		ret = 1;
-	return filter->config->not_mail_from_table < 0 ? !ret : ret;
+	return filter_table_match(filter->config->mail_from_table, kind, key,
+	    filter->config->not_mail_from_table);
 }
 
 static int
 filter_check_mail_from_regex(struct filter *filter, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->mail_from_regex == NULL)
 		return 0;
 
-	if (table_match(filter->config->mail_from_regex, K_REGEX, key) > 0)
-		ret = 1;
-	return filter->config->not_mail_from_regex < 0 ? !ret : ret;
+	return filter_table_match(filter->config->mail_from_regex, K_REGEX, key,
+	    filter->config->not_mail_from_regex);
 }
 
 static int
 filter_check_rcpt_to_table(struct filter *filter, enum table_service kind, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->rcpt_to_table == NULL)
 		return 0;
 
-	if (table_match(filter->config->rcpt_to_table, kind, key) > 0)
-		ret = 1;
-	return filter->config->not_rcpt_to_table < 0 ? !ret : ret;
+	return filter_table_match(filter->config->rcpt_to_table, kind, key,
+	    filter->config->not_rcpt_to_table);
 }
 
 static int
 filter_check_rcpt_to_regex(struct filter *filter, const char *key)
 {
-	int	ret = 0;
-
 	if (filter->config->rcpt_to_regex == NULL)
 		return 0;
 
-	if (table_match(filter->config->rcpt_to_regex, K_REGEX, key) > 0)
-		ret = 1;
-	return filter->config->not_rcpt_to_regex < 0 ? !ret : ret;
+	return filter_table_match(filter->config->rcpt_to_regex, K_REGEX, key,
+	    filter->config->not_rcpt_to_regex);
 }
 
 static int
