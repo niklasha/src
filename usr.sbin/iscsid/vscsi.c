@@ -68,6 +68,7 @@ vscsi_dispatch(int fd, short event, void *arg)
 	struct vscsi_ioc_i2t i2t;
 	struct iscsi_pdu_scsi_request *sreq;
 	struct session *s;
+	struct connection *c;
 	struct scsi_task *t;
 	struct pdu *p;
 
@@ -116,9 +117,15 @@ vscsi_dispatch(int fd, short event, void *arg)
 
 	memcpy(sreq->cdb, &i2t.cmd, i2t.cmdlen);
 
-	/* include immediate data of up to FirstBurstLength bytes if allowed */
-	if (i2t.direction == VSCSI_DIR_WRITE && s->active.ImmediateData) {
-		struct connection *c;
+	/*
+	 * Include immediate data of up to FirstBurstLength bytes if allowed.
+	 * While there is no connection it is not known what the next login
+	 * will allow, so let the target request the data in that case.
+	 */
+	/* XXX assumes all connections have same settings */
+	c = TAILQ_FIRST(&s->connections);
+	if (i2t.direction == VSCSI_DIR_WRITE && s->active.ImmediateData &&
+	    s->state == SESS_LOGGED_IN && c && c->state & CONN_RUNNING) {
 		char *buf;
 		u_int32_t t32;
 		size_t size;
@@ -126,9 +133,7 @@ vscsi_dispatch(int fd, short event, void *arg)
 		size = i2t.datalen > s->active.FirstBurstLength ?
 		    s->active.FirstBurstLength : i2t.datalen;
 
-		/* XXX assumes all connections have same settings */
-		c = TAILQ_FIRST(&s->connections);
-		if (c && size > c->active.MaxRecvDataSegmentLength)
+		if (size > c->active.MaxRecvDataSegmentLength)
 			size = c->active.MaxRecvDataSegmentLength;
 
 		if (!(buf = pdu_alloc(size)))
@@ -228,6 +233,8 @@ vscsi_callback(struct connection *c, void *arg, struct pdu *p)
 			conn_fail(c);
 			break;
 		}
+		/* the connection does work, no need to back off any longer */
+		c->session->holdTimer = 0;
 		size = 0;
 		/* XXX handle the various serial numbers */
 		if (sresp->response) {
@@ -264,6 +271,7 @@ send_status:
 			fatal("This does not work as it should");
 		vscsi_data(VSCSI_DATA_READ, t->tag, buf, size);
 		if (sresp->flags & 1) {			/* XXX magic */
+			c->session->holdTimer = 0;
 			conn_task_cleanup(c, &t->task);
 			vscsi_status(t->tag, status, NULL, 0);
 			free(t);
