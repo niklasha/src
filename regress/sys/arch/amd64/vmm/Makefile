@@ -6,12 +6,15 @@ regress:
 	@echo SKIPPED
 .else
 
-PROGS =			vcpu
+PROGS =			vcpu cr0
 WARNINGS =		yes
 
-REGRESS_TARGETS =	run-regress-vcpu
+REGRESS_TARGETS =	run-regress-vcpu run-regress-cr0
 run-regress-vcpu: vcpu
 	${SUDO} ./vcpu
+
+run-regress-cr0: cr0
+	${SUDO} ./cr0
 
 .if ! (make(clean) || make(cleandir) || make(obj))
 .include <bsd.own.mk>
