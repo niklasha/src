@@ -52,6 +52,13 @@ reading events and queries from standard input and
 writing responses to standard output.
 They are not allowed to terminate.
 .Pp
+If one does terminate, does not answer within 30 seconds or violates the
+protocol, all queries to that table result in temporary failures until
+.Xr smtpd 8
+has started a new process,
+which it does right away or, if the last one was short-lived,
+after at most 30 seconds.
+.Pp
 Because
 .Nm
 are standalone programs that communicate with

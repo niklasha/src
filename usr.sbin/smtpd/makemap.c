@@ -63,6 +63,11 @@ fork_proc_backend(const char *backend, const char *conf, const char *procname,
 	return (-1);
 }
 
+void
+table_proc_fork(struct table *table)
+{
+}
+
 int
 makemap(int prog_mode, int argc, char *argv[])
 {

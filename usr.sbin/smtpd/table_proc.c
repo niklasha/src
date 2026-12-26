@@ -18,9 +18,13 @@
  */
 
 #include <errno.h>
+#include <event.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "smtpd.h"
@@ -28,11 +32,33 @@
 
 #define PROTOCOL_VERSION	"0.1"
 
+/*
+ * How long to wait for a table process.  All lookups go through here one at
+ * a time, so one that never answers must not hold up the others for ever.
+ */
+#define TABLE_PROC_TIMEOUT	30
+
+/* The same for a new process to tell which services it has. */
+#define TABLE_PROC_HANDSHAKE	10
+
+/* Longest wait before a table process that keeps failing is restarted. */
+#define TABLE_PROC_MAXDELAY	30
+
+/* Longest line to accept from a table process. */
+#define TABLE_PROC_MAXLINE	(1024 * 1024)
+
 struct table_proc_priv {
-	FILE		*in;
-	FILE		*out;
-	char		*line;
-	size_t		 linesize;
+	int		 fd;		/* -1 if there is no process */
+	char		*buf;		/* line being read, and what follows */
+	size_t		 bufsize;
+	size_t		 buflen;
+	size_t		 linelen;	/* line returned last, with newline */
+
+	struct event	 ev;		/* it exited, or talks unasked */
+	struct event	 timer;		/* time to start a new one */
+	int		 forking;	/* asked the parent for a new one */
+	time_t		 started;
+	int		 delay;
 
 	/*
 	 * The last ID used in a request.  At the moment the protocol
@@ -41,6 +67,16 @@ struct table_proc_priv {
 	 */
 	char		 lastid[16];
 };
+
+static time_t
+table_proc_now(void)
+{
+	struct timespec	 ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == -1)
+		fatal("table-proc: clock_gettime");
+	return (ts.tv_sec);
+}
 
 static char *
 table_proc_nextid(struct table *table)
@@ -55,42 +91,220 @@ table_proc_nextid(struct table *table)
 	return (priv->lastid);
 }
 
+/*
+ * Ask the parent for a new process; it answers with table_proc_forked().
+ */
 static void
+table_proc_restart(int fd, short event, void *arg)
+{
+	struct table		*table = arg;
+	struct table_proc_priv	*priv = table->t_handle;
+
+	if (priv->fd != -1 || priv->forking)
+		return;
+
+	priv->forking = 1;
+	table_proc_fork(table);
+}
+
+/*
+ * The process is of no use any more: it is gone, it hangs, or it does not
+ * follow the protocol.  Losing it must not take smtpd down.  Close the
+ * socket, which makes it exit if it is still there, and get a new one, at
+ * once unless the last ones did not live long.  Until then all lookups in
+ * this table are temporary failures.
+ */
+static void
+table_proc_fail(struct table *table, const char *reason)
+{
+	struct table_proc_priv	*priv = table->t_handle;
+	struct timeval		 tv;
+
+	if (priv->fd != -1) {
+		if (event_initialized(&priv->ev))
+			event_del(&priv->ev);
+		close(priv->fd);
+		priv->fd = -1;
+	}
+	priv->buflen = priv->linelen = 0;
+
+	if (table_proc_now() - priv->started > 2 * TABLE_PROC_MAXDELAY)
+		priv->delay = 0;
+	else if (priv->delay == 0)
+		priv->delay = 1;
+	else if ((priv->delay *= 2) > TABLE_PROC_MAXDELAY)
+		priv->delay = TABLE_PROC_MAXDELAY;
+
+	log_warnx("warn: table-proc: lost process for table %s: %s; "
+	    "lookups fail temporarily, restarting it in %d seconds",
+	    table->t_name, reason, priv->delay);
+
+	tv.tv_sec = priv->delay;
+	tv.tv_usec = 0;
+	evtimer_set(&priv->timer, table_proc_restart, table);
+	evtimer_add(&priv->timer, &tv);
+}
+
+/*
+ * Replies are read when we wait for them, so if there is something to read
+ * at any other time the process has exited or is out of step.
+ */
+static void
+table_proc_event(int fd, short event, void *arg)
+{
+	struct table	*table = arg;
+	char		 c;
+	ssize_t		 n;
+
+	if ((n = read(fd, &c, 1)) == -1 && (errno == EINTR || errno == EAGAIN))
+		return;
+	table_proc_fail(table, n == 0 ? "it exited" :
+	    n == -1 ? strerror(errno) : "unexpected output");
+}
+
+static int
+table_proc_write(struct table_proc_priv *priv, const char *s, size_t len)
+{
+	ssize_t	 n;
+
+	while (len > 0) {
+		if ((n = write(priv->fd, s, len)) == -1) {
+			if (errno == EINTR)
+				continue;
+			return (-1);
+		}
+		s += n;
+		len -= n;
+	}
+	return (0);
+}
+
+/*
+ * Read one line, without the newline.  It is valid until the next call.
+ * Returns NULL, and the reason, if there is none before the deadline; 0 is
+ * no deadline.
+ */
+static char *
+table_proc_readline(struct table_proc_priv *priv, time_t deadline,
+    const char **reason)
+{
+	struct pollfd	 pfd;
+	time_t		 now;
+	int		 timeout = INFTIM;
+	ssize_t		 n;
+	size_t		 newsize;
+	char		*nl, *p;
+
+	/* drop the previous line */
+	if (priv->linelen > 0) {
+		priv->buflen -= priv->linelen;
+		memmove(priv->buf, priv->buf + priv->linelen, priv->buflen);
+		priv->linelen = 0;
+	}
+
+	for (;;) {
+		if (priv->buflen > 0 &&
+		    (nl = memchr(priv->buf, '\n', priv->buflen)) != NULL) {
+			*nl = '\0';
+			priv->linelen = nl - priv->buf + 1;
+			return (priv->buf);
+		}
+
+		if (priv->buflen == priv->bufsize) {
+			if (priv->bufsize >= TABLE_PROC_MAXLINE) {
+				*reason = "line too long";
+				return (NULL);
+			}
+			newsize = priv->bufsize ? priv->bufsize * 2 : LINE_MAX;
+			if ((p = realloc(priv->buf, newsize)) == NULL) {
+				*reason = "out of memory";
+				return (NULL);
+			}
+			priv->buf = p;
+			priv->bufsize = newsize;
+		}
+
+		if (deadline != 0) {
+			if ((now = table_proc_now()) >= deadline) {
+				*reason = "no answer";
+				return (NULL);
+			}
+			timeout = (deadline - now) * 1000;
+		}
+		pfd.fd = priv->fd;
+		pfd.events = POLLIN;
+		if ((n = poll(&pfd, 1, timeout)) == -1) {
+			if (errno == EINTR)
+				continue;
+			*reason = strerror(errno);
+			return (NULL);
+		}
+		if (n == 0)
+			continue;
+
+		n = read(priv->fd, priv->buf + priv->buflen,
+		    priv->bufsize - priv->buflen);
+		if (n == -1) {
+			if (errno == EINTR || errno == EAGAIN)
+				continue;
+			*reason = strerror(errno);
+			return (NULL);
+		}
+		if (n == 0) {
+			*reason = "it exited";
+			return (NULL);
+		}
+		priv->buflen += n;
+	}
+}
+
+static int
 table_proc_send(struct table *table, const char *type, int service,
     const char *param)
 {
 	struct table_proc_priv	*priv = table->t_handle;
 	struct timeval		 tv;
+	char			*req = NULL;
+	int			 len, r;
+
+	if (priv->fd == -1)
+		return (-1);
 
 	gettimeofday(&tv, NULL);
-	fprintf(priv->out, "table|%s|%lld.%06ld|%s|%s",
-	    PROTOCOL_VERSION, (long long)tv.tv_sec, (long)tv.tv_usec,
-	    table->t_name, type);
-	if (service != -1) {
-		fprintf(priv->out, "|%s|%s", table_service_name(service),
-		    table_proc_nextid(table));
-		if (param)
-			fprintf(priv->out, "|%s", param);
-		fputc('\n', priv->out);
-	} else
-		fprintf(priv->out, "|%s\n", table_proc_nextid(table));
+	if (service != -1)
+		len = asprintf(&req, "table|%s|%lld.%06ld|%s|%s|%s|%s%s%s\n",
+		    PROTOCOL_VERSION, (long long)tv.tv_sec, (long)tv.tv_usec,
+		    table->t_name, type, table_service_name(service),
+		    table_proc_nextid(table), param ? "|" : "",
+		    param ? param : "");
+	else
+		len = asprintf(&req, "table|%s|%lld.%06ld|%s|%s|%s\n",
+		    PROTOCOL_VERSION, (long long)tv.tv_sec, (long)tv.tv_usec,
+		    table->t_name, type, table_proc_nextid(table));
+	if (len == -1) {
+		log_warn("warn: table-proc: asprintf");
+		return (-1);
+	}
 
-	if (fflush(priv->out) == EOF)
-		fatal("table-proc: fflush");
+	if ((r = table_proc_write(priv, req, len)) == -1)
+		table_proc_fail(table, strerror(errno));
+	freezero(req, len);
+	return (r);
 }
 
+/* Returns NULL if there is no usable reply; the process is given up then. */
 static const char *
 table_proc_recv(struct table *table, const char *type)
 {
 	struct table_proc_priv	*priv = table->t_handle;
-	const char		*l;
-	ssize_t			 linelen;
+	const char		*l, *reason;
 	size_t			 len;
 
-	if ((linelen = getline(&priv->line, &priv->linesize, priv->in)) == -1)
-		fatal("table-proc: getline");
-	priv->line[strcspn(priv->line, "\n")] = '\0';
-	l = priv->line;
+	if ((l = table_proc_readline(priv,
+	    table_proc_now() + TABLE_PROC_TIMEOUT, &reason)) == NULL) {
+		table_proc_fail(table, reason);
+		return (NULL);
+	}
 
 	len = strlen(type);
 	if (strncmp(l, type, len) != 0)
@@ -111,8 +325,85 @@ table_proc_recv(struct table *table, const char *type)
 	return (++l);
 
  err:
-	log_warnx("warn: table-proc: failed to parse reply");
-	fatalx("table-proc: exiting");
+	table_proc_fail(table, "failed to parse reply");
+	return (NULL);
+}
+
+/*
+ * Greet a new process and learn which services it has, before the deadline.
+ * Returns NULL if all is well, or else the reason.
+ */
+static const char *
+table_proc_handshake(struct table *table, time_t deadline)
+{
+	struct table_proc_priv	*priv = table->t_handle;
+	const char		*reason;
+	char			*s, *conf = NULL;
+	int			 len, r, service, services = 0;
+
+	len = asprintf(&conf, "config|smtpd-version|"SMTPD_VERSION"\n"
+	    "config|protocol|"PROTOCOL_VERSION"\n"
+	    "config|tablename|%s\n"
+	    "config|ready\n", table->t_name);
+	if (len == -1)
+		return ("out of memory");
+	r = table_proc_write(priv, conf, len);
+	free(conf);
+	if (r == -1)
+		return (strerror(errno));
+
+	for (;;) {
+		if ((s = table_proc_readline(priv, deadline, &reason)) == NULL)
+			return (reason);
+		if (strncmp(s, "register|", 9) != 0)
+			return ("invalid handshake reply");
+		s += 9;
+		if (!strcmp(s, "ready"))
+			break;
+		service = table_service_from_name(s);
+		if (service == -1 || service == K_NONE)
+			return ("unknown service");
+
+		services |= service;
+	}
+	if (services == 0)
+		return ("no services registered");
+
+	table->t_services = services;
+	event_set(&priv->ev, priv->fd, EV_READ | EV_PERSIST, table_proc_event,
+	    table);
+	event_add(&priv->ev, NULL);
+	return (NULL);
+}
+
+/*
+ * The parent has started a new process, or could not if fd is -1.
+ */
+void
+table_proc_forked(struct table *table, int fd)
+{
+	struct table_proc_priv	*priv = table->t_handle;
+	const char		*reason;
+
+	if (priv == NULL || !priv->forking) {
+		if (fd != -1)
+			close(fd);
+		return;
+	}
+
+	priv->forking = 0;
+	priv->fd = fd;
+	priv->started = table_proc_now();
+	if (fd == -1)
+		reason = "could not start it";
+	else
+		reason = table_proc_handshake(table,
+		    priv->started + TABLE_PROC_HANDSHAKE);
+	if (reason != NULL)
+		table_proc_fail(table, reason);
+	else
+		log_info("info: table-proc: restarted process for table %s",
+		    table->t_name);
 }
 
 /*
@@ -123,57 +414,18 @@ static int
 table_proc_open(struct table *table)
 {
 	struct table_proc_priv	*priv;
-	const char		*s;
-	ssize_t			 len;
-	int			 service, services = 0;
-	int			 fd, fdd;
+	const char		*reason;
 
 	priv = xcalloc(1, sizeof(*priv));
-
-	fd = fork_proc_backend("table", table->t_config, table->t_name, 1);
-	if (fd == -1)
-		fatalx("table-proc: exiting");
-	if ((fdd = dup(fd)) == -1) {
-		log_warnx("warn: table-proc: dup");
-		fatalx("table-proc: exiting");
-	}
-	if ((priv->in = fdopen(fd, "r")) == NULL)
-		fatalx("table-proc: fdopen");
-	if ((priv->out = fdopen(fdd, "w")) == NULL)
-		fatalx("table-proc: fdopen");
-
-	fprintf(priv->out, "config|smtpd-version|"SMTPD_VERSION"\n");
-	fprintf(priv->out, "config|protocol|"PROTOCOL_VERSION"\n");
-	fprintf(priv->out, "config|tablename|%s\n", table->t_name);
-	fprintf(priv->out, "config|ready\n");
-	if (fflush(priv->out) == EOF)
-		fatalx("table-proc: fflush");
-
-	while ((len = getline(&priv->line, &priv->linesize, priv->in)) != -1) {
-		priv->line[strcspn(priv->line, "\n")] = '\0';
-
-		if (strncmp(priv->line, "register|", 9) != 0)
-			fatalx("table-proc: invalid handshake reply");
-
-		s = priv->line + 9;
-		if (!strcmp(s, "ready"))
-			break;
-		service = table_service_from_name(s);
-		if (service == -1 || service == K_NONE)
-			fatalx("table-proc: unknown service %s", s);
-
-		services |= service;
-	}
-
-	if (ferror(priv->in))
-		fatal("table-proc: getline");
-	if (feof(priv->in))
-		fatalx("table-proc: unexpected EOF during handshake");
-	if (services == 0)
-		fatalx("table-proc: no services registered");
-
-	table->t_services = services;
+	priv->started = table_proc_now();
 	table->t_handle = priv;
+
+	/* a table that does not work from the start is a mistake in the setup */
+	priv->fd = fork_proc_backend("table", table->t_config, table->t_name, 1);
+	if (priv->fd == -1)
+		fatalx("table-proc: exiting");
+	if ((reason = table_proc_handshake(table, 0)) != NULL)
+		fatalx("table-proc: table %s: %s", table->t_name, reason);
 
 	return (1);
 }
@@ -183,8 +435,9 @@ table_proc_update(struct table *table)
 {
 	const char		*r;
 
-	table_proc_send(table, "update", -1, NULL);
-	r = table_proc_recv(table, "update-result");
+	if (table_proc_send(table, "update", -1, NULL) == -1 ||
+	    (r = table_proc_recv(table, "update-result")) == NULL)
+		return (0);
 	if (!strcmp(r, "ok"))
 		return (1);
 
@@ -197,8 +450,8 @@ table_proc_update(struct table *table)
 		return (0);
 	}
 
-	log_warnx("warn: table-proc: failed parse reply");
-	fatalx("table-proc: exiting");
+	table_proc_fail(table, "failed to parse reply");
+	return (0);
 }
 
 static void
@@ -206,14 +459,58 @@ table_proc_close(struct table *table)
 {
 	struct table_proc_priv	*priv = table->t_handle;
 
-	if (fclose(priv->in) == EOF)
-		fatal("table-proc: fclose");
-	if (fclose(priv->out) == EOF)
-		fatal("table-proc: fclose");
-	free(priv->line);
+	if (priv->fd != -1) {
+		event_del(&priv->ev);
+		close(priv->fd);
+	} else if (evtimer_initialized(&priv->timer))
+		evtimer_del(&priv->timer);
+	free(priv->buf);
 	free(priv);
 
 	table->t_handle = NULL;
+}
+
+/*
+ * The part that lookup and fetch have in common: 1 if there is a value,
+ * 0 if there is none, -1 if we do not know, which is a temporary failure.
+ */
+static int
+table_proc_result(struct table *table, const char *req, const char *r,
+    char **dst)
+{
+	if (!strcmp(r, "not-found"))
+		return (0);
+
+	if (!strncmp(r, "error", 5)) {
+		if (r[5] == '|') {
+			r += 6;
+			log_warnx("warn: table-proc: %s %s failed: %s",
+			    table->t_name, req, r);
+		}
+		errno = EAGAIN;
+		return (-1);
+	}
+
+	/* check op */
+	if (dst == NULL && !strncmp(r, "found", 5))
+		return (1);
+
+	if (dst == NULL || strncmp(r, "found|", 6) != 0) {
+		table_proc_fail(table, "failed to parse reply");
+		errno = EAGAIN;
+		return (-1);
+	}
+
+	r += 6;
+	if (*r == '\0') {
+		log_warnx("warn: table-proc: %s %s failed: empty response",
+		    table->t_name, req);
+		errno = EINVAL;
+		return (-1);
+	}
+	if ((*dst = strdup(r)) == NULL)
+		return (-1);
+	return (1);
 }
 
 static int
@@ -228,45 +525,17 @@ table_proc_lookup(struct table *table, enum table_service s, const char *k, char
 	}
 
 	/* k cannot contain newlines */
-	if (k[strcspn(k, "\r\n")] != '\0')
-		return (-1);
-
-	table_proc_send(table, req, s, k);
-	r = table_proc_recv(table, res);
-
-	if (!strcmp(r, "not-found"))
-		return (0);
-
-	if (!strncmp(r, "error", 5)) {
-		if (r[5] == '|') {
-			r += 6;
-			log_warnx("warn: table-proc: %s %s failed: %s",
-			    table->t_name, req, r);
-		}
+	if (k[strcspn(k, "\r\n")] != '\0') {
+		errno = EINVAL;
 		return (-1);
 	}
 
-	if (dst == NULL) {
-		/* check op */
-		if (!strncmp(r, "found", 5))
-			return (1);
-		log_warnx("warn: table-proc: failed to parse reply");
-		fatalx("table-proc: exiting");
-	}
-
-	/* lookup op */
-	if (strncmp(r, "found|", 6) != 0) {
-		log_warnx("warn: table-proc: failed to parse reply");
-		fatalx("table-proc: exiting");
-	}
-	r += 6;
-	if (*r == '\0') {
-		log_warnx("warn: table-proc: empty response");
-		fatalx("table-proc: exiting");
-	}
-	if ((*dst = strdup(r)) == NULL)
+	if (table_proc_send(table, req, s, k) == -1 ||
+	    (r = table_proc_recv(table, res)) == NULL) {
+		errno = EAGAIN;
 		return (-1);
-	return (1);
+	}
+	return (table_proc_result(table, req, r, dst));
 }
 
 static int
@@ -274,34 +543,12 @@ table_proc_fetch(struct table *table, enum table_service s, char **dst)
 {
 	const char		*r;
 
-	table_proc_send(table, "fetch", s, NULL);
-	r = table_proc_recv(table, "fetch-result");
-
-	if (!strcmp(r, "not-found"))
-		return (0);
-
-	if (!strncmp(r, "error", 5)) {
-		if (r[5] == '|') {
-			r += 6;
-			log_warnx("warn: table-proc: %s fetch failed: %s",
-			    table->t_name, r);
-		}
+	if (table_proc_send(table, "fetch", s, NULL) == -1 ||
+	    (r = table_proc_recv(table, "fetch-result")) == NULL) {
+		errno = EAGAIN;
 		return (-1);
 	}
-
-	if (strncmp(r, "found|", 6) != 0) {
-		log_warnx("warn: table-proc: failed to parse reply");
-		fatalx("table-proc: exiting");
-	}
-	r += 6;
-	if (*r == '\0') {
-		log_warnx("warn: table-proc: empty response");
-		fatalx("table-proc: exiting");
-	}
-
-	if ((*dst = strdup(r)) == NULL)
-		return (-1);
-	return (1);
+	return (table_proc_result(table, "fetch", r, dst));
 }
 
 struct table_backend table_backend_proc = {

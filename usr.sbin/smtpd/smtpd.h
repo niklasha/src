@@ -306,6 +306,7 @@ enum imsg_type {
 
 	IMSG_LKA_PROCESSOR_FORK,
 	IMSG_LKA_PROCESSOR_ERRFD,
+	IMSG_LKA_TABLE_FORK,
 
 	IMSG_REPORT_SMTP_LINK_CONNECT,
 	IMSG_REPORT_SMTP_LINK_DISCONNECT,
@@ -1611,6 +1612,7 @@ void smtp_session_imsg(struct mproc *, struct imsg *);
 /* smtpd.c */
 void imsg_dispatch(struct mproc *, struct imsg *);
 int fork_proc_backend(const char *, const char *, const char *, int);
+void table_proc_fork(struct table *);
 
 
 /* srs.c */
@@ -1656,6 +1658,9 @@ int table_regex_match(const char *, const char *);
 void	table_open_all(struct smtpd *);
 void	table_dump_all(struct smtpd *);
 void	table_close_all(struct smtpd *);
+
+/* table_proc.c */
+void	table_proc_forked(struct table *, int);
 
 
 /* to.c */

@@ -359,6 +359,17 @@ lka_imsg(struct mproc *p, struct imsg *imsg)
 		lka_proc_forked(procname, tag, subsystems, imsg_get_fd(imsg));
 		return;
 
+	case IMSG_LKA_TABLE_FORK:
+		m_msg(&m, imsg);
+		m_get_string(&m, &tablename);
+		m_end(&m);
+
+		fd = imsg_get_fd(imsg);
+		if ((table = table_find(env, tablename)) == NULL)
+			fatalx("lka: no table %s", tablename);
+		table_proc_forked(table, fd);
+		return;
+
 	case IMSG_LKA_PROCESSOR_ERRFD:
 		m_msg(&m, imsg);
 		m_get_string(&m, &procname);
@@ -638,6 +649,9 @@ lka_sig_handler(int sig, short event, void *p)
 	case SIGCHLD:
 		do {
 			pid = waitpid(-1, &status, WNOHANG);
+			if (pid > 0 && WIFSIGNALED(status))
+				log_warnx("warn: lka: process %d terminated; "
+				    "signal %d", pid, WTERMSIG(status));
 		} while (pid > 0 || (pid == -1 && errno == EINTR));
 		break;
 	default:
