@@ -129,6 +129,7 @@ void vmm_inject_gp(struct vcpu *);
 void vmm_inject_db(struct vcpu *);
 enum vmm_action vmx_handle_intr(struct vcpu *);
 void vmx_handle_misc_enable_msr(struct vcpu *);
+uint64_t vmx_misc_enable_filter(uint64_t);
 int vmm_get_guest_memtype(struct vm *, paddr_t);
 vaddr_t vmm_translate_gpa(struct vm *, paddr_t);
 int vmx_get_guest_faulttype(void);
@@ -1404,6 +1405,8 @@ vcpu_writeregs_vmx(struct vcpu *vcpu, uint64_t regmask, int loadvmcs,
 		for (i = 0; i < VCPU_REGS_NMSRS; i++) {
 			msr_store[i].vms_data = msrs[i];
 		}
+		msr_store[VCPU_REGS_MISC_ENABLE].vms_data =
+		    vmx_misc_enable_filter(msrs[VCPU_REGS_MISC_ENABLE]);
 	}
 
 	if (regmask & VM_RWREGS_DRS) {
@@ -2464,8 +2467,6 @@ vcpu_reset_regs_vmx(struct vcpu *vcpu, struct vcpu_reg_state *vrs)
 	msr_store[VCPU_HOST_REGS_SFMASK].vms_data = rdmsr(MSR_SFMASK);
 	msr_store[VCPU_HOST_REGS_KGSBASE].vms_index = MSR_KERNELGSBASE;
 	msr_store[VCPU_HOST_REGS_KGSBASE].vms_data = 0;
-	msr_store[VCPU_HOST_REGS_MISC_ENABLE].vms_index = MSR_MISC_ENABLE;
-	msr_store[VCPU_HOST_REGS_MISC_ENABLE].vms_data = msr_misc_enable;
 
 	/*
 	 * Select guest MSRs to be loaded on entry / saved on exit
@@ -2481,38 +2482,29 @@ vcpu_reset_regs_vmx(struct vcpu *vcpu, struct vcpu_reg_state *vrs)
 	msr_store[VCPU_REGS_MISC_ENABLE].vms_index = MSR_MISC_ENABLE;
 
 	/*
-	 * Initialize MSR_MISC_ENABLE as it can't be read and populated from vmd
-	 * and some of the content is based on the host.
+	 * The entry-load and exit-store areas share memory.  MISC_ENABLE is
+	 * the final slot, kept only as a software shadow, and must not be in
+	 * any of the hardware MSR lists: some of its bits affect other threads
+	 * and cores, and with XD disabled the CPU can not load the host's EFER
+	 * at the next VM exit, which shuts down the whole host (VMX abort).
 	 */
-	msr_store[VCPU_REGS_MISC_ENABLE].vms_data = msr_misc_enable;
-	msr_store[VCPU_REGS_MISC_ENABLE].vms_data &=
-	    ~(MISC_ENABLE_TCC | MISC_ENABLE_PERF_MON_AVAILABLE |
-	      MISC_ENABLE_EIST_ENABLED | MISC_ENABLE_ENABLE_MONITOR_FSM |
-	      MISC_ENABLE_xTPR_MESSAGE_DISABLE);
-	msr_store[VCPU_REGS_MISC_ENABLE].vms_data |=
-	      MISC_ENABLE_BTS_UNAVAILABLE | MISC_ENABLE_PEBS_UNAVAILABLE;
-
-	/*
-	 * Currently we use the same memory for guest MSRs (entry-load and
-	 * exit-store) so they have the same count.  We exit-load the same
-	 * host MSRs, so same count but different memory.  Those are just
-	 * our current choices, not architectural requirements.
-	 */
-	if (vmwrite(VMCS_EXIT_MSR_STORE_COUNT, VCPU_REGS_NMSRS)) {
+	CTASSERT(VCPU_REGS_MISC_ENABLE + 1 == VCPU_REGS_NMSRS);
+	CTASSERT(VCPU_HOST_REGS_MISC_ENABLE + 1 == VCPU_HOST_REGS_NMSRS);
+	if (vmwrite(VMCS_EXIT_MSR_STORE_COUNT, VCPU_REGS_MISC_ENABLE)) {
 		DPRINTF("%s: error setting guest MSR exit store count\n",
 		    __func__);
 		ret = EINVAL;
 		goto exit;
 	}
 
-	if (vmwrite(VMCS_EXIT_MSR_LOAD_COUNT, VCPU_HOST_REGS_NMSRS)) {
+	if (vmwrite(VMCS_EXIT_MSR_LOAD_COUNT, VCPU_HOST_REGS_MISC_ENABLE)) {
 		DPRINTF("%s: error setting guest MSR exit load count\n",
 		    __func__);
 		ret = EINVAL;
 		goto exit;
 	}
 
-	if (vmwrite(VMCS_ENTRY_MSR_LOAD_COUNT, VCPU_REGS_NMSRS)) {
+	if (vmwrite(VMCS_ENTRY_MSR_LOAD_COUNT, VCPU_REGS_MISC_ENABLE)) {
 		DPRINTF("%s: error setting guest MSR entry load count\n",
 		    __func__);
 		ret = EINVAL;
@@ -2571,6 +2563,17 @@ vcpu_reset_regs_vmx(struct vcpu *vcpu, struct vcpu_reg_state *vrs)
 	ret = vcpu_writeregs_vmx(vcpu, VM_RWREGS_ALL, 0, vrs);
 
 	/*
+	 * Initialize the MISC_ENABLE shadow after writing the supplied state:
+	 * vmd can't know the value, as some of it is based on the host.
+	 */
+	msr_misc_enable = vmx_misc_enable_filter(msr_misc_enable);
+	msr_misc_enable &= ~(uint64_t)(MISC_ENABLE_PERF_MON_AVAILABLE |
+	    MISC_ENABLE_ENABLE_MONITOR_FSM | MISC_ENABLE_LIMIT_CPUID_MAXVAL);
+	msr_misc_enable |=
+	    MISC_ENABLE_BTS_UNAVAILABLE | MISC_ENABLE_PEBS_UNAVAILABLE;
+	msr_store[VCPU_REGS_MISC_ENABLE].vms_data = msr_misc_enable;
+
+	/*
 	 * Set up the MSR bitmap
 	 */
 	memset((uint8_t *)vcpu->vc_msr_bitmap_va, 0xFF, PAGE_SIZE);
@@ -2587,7 +2590,6 @@ vcpu_reset_regs_vmx(struct vcpu *vcpu, struct vcpu_reg_state *vrs)
 	vmx_setmsrbrw(vcpu, MSR_GSBASE);
 	vmx_setmsrbrw(vcpu, MSR_KERNELGSBASE);
 
-	vmx_setmsrbr(vcpu, MSR_MISC_ENABLE);
 	vmx_setmsrbr(vcpu, MSR_TSC);
 
 	/* If host supports CET, pass through access to the guest. */
@@ -6235,6 +6237,7 @@ vmx_handle_rdmsr(struct vcpu *vcpu)
 {
 	uint64_t *rax, *rdx;
 	uint64_t *rcx;
+	struct vmx_msr_store *msr_store;
 	enum vmm_action action;
 
 	rax = &vcpu->vc_gueststate.vg_rax;
@@ -6252,6 +6255,13 @@ vmx_handle_rdmsr(struct vcpu *vcpu)
 	case MSR_CR_PAT:
 		*rax = (vcpu->vc_shadow_pat & 0xFFFFFFFFULL);
 		*rdx = (vcpu->vc_shadow_pat >> 32);
+		action = VMM_ACTION_ADVANCE;
+		break;
+	case MSR_MISC_ENABLE:
+		msr_store = (struct vmx_msr_store *)
+		    vcpu->vc_vmx_msr_exit_save_va;
+		*rax = (uint32_t)msr_store[VCPU_REGS_MISC_ENABLE].vms_data;
+		*rdx = msr_store[VCPU_REGS_MISC_ENABLE].vms_data >> 32;
 		action = VMM_ACTION_ADVANCE;
 		break;
 	case MSR_APICBASE:
@@ -6387,6 +6397,30 @@ vmm_handle_xsetbv(struct vcpu *vcpu, uint64_t *rax)
 }
 
 /*
+ * vmx_misc_enable_filter
+ *
+ * Removes the bits a guest may not set from a value for the MISC_ENABLE
+ * software shadow: TCC, EIST, xTPR, and XD disable, as vmm(4) can't turn off
+ * XD for a guest.  The shadow is never loaded into the physical MSR.
+ *
+ * Parameters:
+ *  val: the value written by the guest or by vmd(8)
+ *
+ * Return value:
+ *  The value to store in the shadow
+ */
+uint64_t
+vmx_misc_enable_filter(uint64_t val)
+{
+	val &= ~(uint64_t)(MISC_ENABLE_TCC | MISC_ENABLE_EIST_ENABLED |
+	    MISC_ENABLE_xTPR_MESSAGE_DISABLE);
+	/* MISC_ENABLE_XD_BIT_DISABLE is a bit of the high dword. */
+	val &= ~((uint64_t)MISC_ENABLE_XD_BIT_DISABLE << 32);
+
+	return (val);
+}
+
+/*
  * vmx_handle_misc_enable_msr
  *
  * Handler for writes to the MSR_MISC_ENABLE (0x1a0) MSR on Intel CPUs. We
@@ -6400,18 +6434,15 @@ vmm_handle_xsetbv(struct vcpu *vcpu, uint64_t *rax)
 void
 vmx_handle_misc_enable_msr(struct vcpu *vcpu)
 {
-	uint64_t *rax, *rdx;
+	uint64_t val;
 	struct vmx_msr_store *msr_store;
 
-	rax = &vcpu->vc_gueststate.vg_rax;
-	rdx = &vcpu->vc_gueststate.vg_rdx;
+	/* Leave the guest's %rax and %rdx alone, wrmsr does not change them. */
+	val = (vcpu->vc_gueststate.vg_rax & 0xFFFFFFFFULL) |
+	    (vcpu->vc_gueststate.vg_rdx << 32);
+
 	msr_store = (struct vmx_msr_store *)vcpu->vc_vmx_msr_exit_save_va;
-
-	/* Filter out guest writes to TCC, EIST, and xTPR */
-	*rax &= ~(MISC_ENABLE_TCC | MISC_ENABLE_EIST_ENABLED |
-	    MISC_ENABLE_xTPR_MESSAGE_DISABLE);
-
-	msr_store[VCPU_REGS_MISC_ENABLE].vms_data = *rax | (*rdx << 32);
+	msr_store[VCPU_REGS_MISC_ENABLE].vms_data = vmx_misc_enable_filter(val);
 }
 
 /*

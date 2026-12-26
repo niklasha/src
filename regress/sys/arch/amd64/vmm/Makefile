@@ -6,15 +6,24 @@ regress:
 	@echo SKIPPED
 .else
 
-PROGS =			vcpu cr0
+PROGS =			vcpu cr0 misc_enable
 WARNINGS =		yes
 
-REGRESS_TARGETS =	run-regress-vcpu run-regress-cr0
+REGRESS_TARGETS =	run-regress-vcpu run-regress-cr0 run-regress-misc_enable
 run-regress-vcpu: vcpu
 	${SUDO} ./vcpu
 
 run-regress-cr0: cr0
 	${SUDO} ./cr0
+
+run-regress-misc_enable: misc_enable
+	${SUDO} ./misc_enable
+
+# Not in REGRESS_TARGETS on purpose: this also runs a guest that sets XD
+# disable, which takes the whole host down if vmm(4) lets it through.  Run it
+# by name on a kernel that is known to be good: make run-regress-misc_enable-guest
+run-regress-misc_enable-guest: misc_enable
+	${SUDO} ./misc_enable guest
 
 .if ! (make(clean) || make(cleandir) || make(obj))
 .include <bsd.own.mk>
