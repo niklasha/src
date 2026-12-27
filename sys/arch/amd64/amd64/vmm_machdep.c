@@ -562,6 +562,7 @@ int
 vm_rwvmparams(struct vm *vm, struct vm_rwvmparams_params *vpp, int dir)
 {
 	struct vcpu *vcpu;
+	struct vcpu_inject_event inject;
 	int ret = 0;
 
 	vcpu = vm_find_vcpu(vm, vpp->vpp_vcpu_id);
@@ -581,7 +582,18 @@ vm_rwvmparams(struct vm *vm, struct vm_rwvmparams_params *vpp, int dir)
 		if (vpp->vpp_mask & VM_RWVMPARAMS_PVCLOCK_VERSION)
 			vcpu->vc_pvclock_version = vpp->vpp_pvclock_version;
 		if (vpp->vpp_mask & VM_RWVMPARAMS_PVCLOCK_SYSTEM_GPA) {
-			vmm_init_pvclock(vcpu, vpp->vpp_pvclock_system_gpa, 0);
+			/*
+			 * No guest instruction is to blame for a bad address
+			 * here: tell the caller and leave the guest alone.
+			 */
+			rw_enter_write(&vcpu->vc_lock);
+			inject = vcpu->vc_inject;
+			if (vmm_init_pvclock(vcpu, vpp->vpp_pvclock_system_gpa,
+			    0) == VMM_ACTION_INJECT) {
+				vcpu->vc_inject = inject;
+				ret = EINVAL;
+			}
+			rw_exit_write(&vcpu->vc_lock);
 		}
 	}
 out:
