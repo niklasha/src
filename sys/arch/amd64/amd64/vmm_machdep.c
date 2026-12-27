@@ -620,10 +620,15 @@ vm_rwregs(struct vm *vm, struct vm_rwregs_params *vrwp, int dir)
 	}
 
 	/* RESETCPU supplies the reset XCR0; WRITEREGS must supply a valid one. */
-	if (dir && xsave_mask && (vrwp->vrwp_mask & VM_RWREGS_CRS) &&
-	    !vmm_xcr0_valid(vrs->vrs_crs[VCPU_REGS_XCR0], vmm_xcr0_mask())) {
-		ret = EINVAL;
-		goto out;
+	if (dir && (vrwp->vrwp_mask & VM_RWREGS_CRS)) {
+		if (xsave_mask == 0) {
+			/* No XSETBV on this host, so the guest has no XCR0. */
+			vrs->vrs_crs[VCPU_REGS_XCR0] = 0;
+		} else if (!vmm_xcr0_valid(vrs->vrs_crs[VCPU_REGS_XCR0],
+		    vmm_xcr0_mask())) {
+			ret = EINVAL;
+			goto out;
+		}
 	}
 
 	rw_enter_write(&vcpu->vc_lock);
