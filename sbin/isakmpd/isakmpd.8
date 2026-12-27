@@ -257,6 +257,9 @@ Additionally,
 .Nm
 will not delete SAs on shutdown
 by sending delete messages to all peers.
+It also never sends an INITIAL-CONTACT notification,
+which would make a peer delete the SAs that
+sasyncd has copied from another member of the carp group.
 .It Fl T
 When this option is given, NAT-Traversal will be disabled and
 .Nm
