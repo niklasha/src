@@ -75,6 +75,7 @@
 #include "x509.h"
 
 extern int acquire_only;
+extern int delete_sas;
 
 #define MINIMUM(a, b)	(((a) < (b)) ? (a) : (b))
 #define MAXIMUM(a, b)	(((a) > (b)) ? (a) : (b))
@@ -2341,7 +2342,12 @@ ipsec_initial_contact(struct message *msg)
 {
 	u_int8_t *buf;
 
-	if (ipsec_contacted(msg))
+	/*
+	 * INITIAL-CONTACT makes the peer delete all the SAs it has with us.
+	 * With -S they are not only ours: the peer may be using SAs that
+	 * another carp(4) group member negotiated and sasyncd(8) copied here.
+	 */
+	if (!delete_sas || ipsec_contacted(msg))
 		return 0;
 
 	buf = malloc(ISAKMP_NOTIFY_SZ + ISAKMP_HDR_COOKIES_LEN);
