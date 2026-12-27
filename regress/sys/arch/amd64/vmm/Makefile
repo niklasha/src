@@ -6,10 +6,11 @@ regress:
 	@echo SKIPPED
 .else
 
-PROGS =			vcpu cr0 commit misc_enable
+PROGS =			vcpu cr0 commit inject misc_enable params
 WARNINGS =		yes
 
-REGRESS_TARGETS =	run-regress-vcpu run-regress-cr0 run-regress-misc_enable
+REGRESS_TARGETS =	run-regress-vcpu run-regress-cr0 run-regress-misc_enable \
+			run-regress-params run-regress-inject
 run-regress-vcpu: vcpu
 	${SUDO} ./vcpu
 
@@ -18,6 +19,12 @@ run-regress-cr0: cr0
 
 run-regress-misc_enable: misc_enable
 	${SUDO} ./misc_enable
+
+run-regress-params: params
+	${SUDO} ./params
+
+run-regress-inject: inject
+	${SUDO} ./inject
 
 # Not in REGRESS_TARGETS on purpose: this also runs a guest that sets XD
 # disable, which takes the whole host down if vmm(4) lets it through.  Run it
