@@ -119,6 +119,7 @@ char  *wdc_atapi_in_data_phase(struct wdc_xfer *, int, int);
 int   wdc_atapi_intr(struct channel_softc *, struct wdc_xfer *, int);
 void  wdc_atapi_done(struct channel_softc *, struct wdc_xfer *,
 	int, struct atapi_return_args *);
+void  wdc_atapi_complete(struct channel_softc *, struct wdc_xfer *);
 void  wdc_atapi_reset(struct channel_softc *, struct wdc_xfer *,
 	int, struct atapi_return_args *);
 void  wdc_atapi_reset_2(struct channel_softc *, struct wdc_xfer *,
@@ -562,8 +563,7 @@ wdc_atapi_the_poll_machine(struct channel_softc *chp, struct wdc_xfer *xfer)
 		    &retargs);
 
 		if (xfer->next == NULL) {
-			wdc_free_xfer(chp, xfer);
-			wdcstart(chp);
+			wdc_atapi_complete(chp, xfer);
 			return;
 		}
 
@@ -623,12 +623,7 @@ wdc_atapi_the_machine(struct channel_softc *chp, struct wdc_xfer *xfer,
 			    max((retargs.timeout * hz) / 1000, 1) + 1 + ticks;
 
 		if (xfer->next == NULL) {
-			if (xfer->c_flags & C_POLL_MACHINE)
-				timeout_del(&xfer->atapi_poll_to);
-
-			wdc_free_xfer(chp, xfer);
-			wdcstart(chp);
-
+			wdc_atapi_complete(chp, xfer);
 			return;
 		}
 
@@ -1479,20 +1474,33 @@ void
 wdc_atapi_done(struct channel_softc *chp, struct wdc_xfer *xfer,
     int timeout, struct atapi_return_args *ret)
 {
+	/* the state machine calls wdc_atapi_complete() now */
+	xfer->next = NULL;
+	return;
+}
+
+/*
+ * scsi_done() may free the transfer or, for a retry, queue it again.  So take
+ * it off the queue first, and do not touch it afterwards.
+ */
+void
+wdc_atapi_complete(struct channel_softc *chp, struct wdc_xfer *xfer)
+{
 	struct scsi_xfer *sc_xfer = xfer->cmd;
 
-	WDCDEBUG_PRINT(("wdc_atapi_done %s:%d:%d: flags 0x%x error 0x%x\n",
+	WDCDEBUG_PRINT(("wdc_atapi_complete %s:%d:%d: flags 0x%x error 0x%x\n",
 	    chp->wdc->sc_dev.dv_xname, chp->channel, xfer->drive,
 	    (u_int)xfer->c_flags, sc_xfer->error), DEBUG_XFERS);
 	WDC_LOG_ATAPI_DONE(chp, xfer->drive, xfer->c_flags, sc_xfer->error);
 
 	if (xfer->c_flags & C_POLL)
 		wdc_enable_intr(chp);
+	if (xfer->c_flags & C_POLL_MACHINE)
+		timeout_del(&xfer->atapi_poll_to);
 
+	wdc_free_xfer(chp, xfer);
 	scsi_done(sc_xfer);
-
-	xfer->next = NULL;
-	return;
+	wdcstart(chp);
 }
 
 
