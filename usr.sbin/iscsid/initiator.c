@@ -48,6 +48,7 @@ struct task_logout {
 	u_int8_t		 reason;
 };
 
+void		 initiator_nop_out(struct connection *, struct pdu *);
 int		 conn_is_leading(struct connection *);
 struct kvp	*initiator_login_kvp(struct connection *, u_int8_t);
 struct pdu	*initiator_login_build(struct connection *,
@@ -285,28 +286,37 @@ initiator_logout(struct session *s, struct connection *c, u_int8_t reason)
 		session_logout_issue(s, &tl->task);
 }
 
+/*
+ * Send a NOP-Out as immediate command.  It can not be a task, because a task
+ * has to wait until the one before it is done.
+ */
+void
+initiator_nop_out(struct connection *c, struct pdu *p)
+{
+	struct iscsi_pdu_nop_out *nopout;
+
+	nopout = pdu_getbuf(p, NULL, PDU_HEADER);
+	nopout->opcode = ISCSI_OP_I_NOP | ISCSI_OP_F_IMMEDIATE;
+	nopout->cmdsn = htonl(c->session->cmdseqnum);
+	conn_pdu_write(c, p);
+}
+
+/* answer a ping of the target */
 void
 initiator_nop_in_imm(struct connection *c, struct pdu *p)
 {
 	struct iscsi_pdu_nop_in *nopin;
-	struct task *t;
 
-	/* fixup NOP-IN to make it a NOP-OUT */
 	nopin = pdu_getbuf(p, NULL, PDU_HEADER);
-	nopin->maxcmdsn = 0;
-	nopin->opcode = ISCSI_OP_I_NOP | ISCSI_OP_F_IMMEDIATE;
-
-	/* and schedule an immediate task */
-	if (!(t = calloc(1, sizeof(*t)))) {
-		log_warn("initiator_nop_in_imm");
+	if (nopin->ttt == 0xffffffff || !(c->state & CONN_RUNNING)) {
+		/* the target does not want an answer or can not get one */
 		pdu_free(p);
 		return;
 	}
 
-	task_init(t, c->session, 1, NULL, NULL, NULL);
-	t->itt = 0xffffffff; /* change ITT because it is just a ping reply */
-	task_pdu_add(t, p);
-	conn_task_issue(c, t);
+	/* fixup NOP-IN to make it a NOP-OUT */
+	nopin->maxcmdsn = 0;
+	initiator_nop_out(c, p);
 }
 
 int
