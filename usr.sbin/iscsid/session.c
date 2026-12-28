@@ -279,6 +279,7 @@ sess_do_conn_loggedin(struct session *s, struct sessev *sev)
 
 	iscsi_merge_sess_params(&s->active, &s->mine, &s->his);
 	vscsi_event(VSCSI_REQPROBE, s->target, -1);
+	s->probed = 1;
 	s->holdTimer = 0;
 
 	return SESS_LOGGED_IN;
@@ -293,6 +294,13 @@ sess_do_conn_fail(struct session *s, struct sessev *sev)
 	if (sev->conn == NULL) {
 		log_warnx("Just what do you think you're doing, Dave?");
 		return -1;
+	}
+
+	/* do not connect again after the logout was sent */
+	if (s->action == SESS_ACT_DOWN) {
+		while ((c = TAILQ_FIRST(&s->connections)) != NULL)
+			conn_free(c);
+		return SESS_FREE;
 	}
 
 	/*
@@ -398,6 +406,14 @@ sess_do_reinstatement(struct session *s, struct sessev *sev)
 
 	/* sess_do_start() did reset the params, use the ones of this login */
 	iscsi_merge_sess_params(&s->active, &s->mine, &s->his);
+
+	/* the first connection may have failed before this was done */
+	if (s->config.SessionType == SESSION_TYPE_DISCOVERY)
+		initiator_discovery(s);
+	else if (!s->probed) {
+		vscsi_event(VSCSI_REQPROBE, s->target, -1);
+		s->probed = 1;
+	}
 
 	return SESS_LOGGED_IN;
 }

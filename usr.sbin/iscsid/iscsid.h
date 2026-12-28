@@ -253,6 +253,7 @@ struct session {
 	int			 holdTimer;	/* internal hold timer */
 	int			 state;
 	int			 action;
+	int			 probed;	/* kernel knows the target */
 };
 
 struct session_poll {
