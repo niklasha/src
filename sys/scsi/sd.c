@@ -746,6 +746,7 @@ sd_buf_done(struct scsi_xfer *xs)
 		}
 		goto retry;
 
+	case XS_RESET:
 	case XS_TIMEOUT:
 retry:
 		if (xs->retries--) {
