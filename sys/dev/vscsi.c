@@ -183,6 +183,7 @@ vscsi_cmd(struct scsi_xfer *xs)
 	}
 
 	ccb->ccb_xs = xs;
+	ccb->ccb_datalen = 0;
 
 	mtx_enter(&sc->sc_state_mtx);
 	if (sc->sc_state == VSCSI_S_RUNNING) {
@@ -655,10 +656,8 @@ vscsi_ccb_get(void *cookie)
 	struct vscsi_ccb		*ccb = NULL;
 
 	ccb = pool_get(&sc->sc_ccb_pool, PR_NOWAIT);
-	if (ccb != NULL) {
+	if (ccb != NULL)
 		ccb->ccb_tag = sc->sc_ccb_tag++;
-		ccb->ccb_datalen = 0;
-	}
 
 	return (ccb);
 }
