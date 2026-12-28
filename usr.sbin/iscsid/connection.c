@@ -85,21 +85,18 @@ conn_new(struct session *s, struct connection_config *cc)
 
 	if (pdu_readbuf_set(&c->prbuf, PDU_READ_SIZE)) {
 		log_warn("conn_new");
-		conn_free(c);
-		return;
+		goto fail;
 	}
 
 	/* create socket */
 	c->fd = socket(c->config.TargetAddr.ss_family, SOCK_STREAM, 0);
 	if (c->fd == -1) {
 		log_warn("conn_new: socket");
-		conn_free(c);
-		return;
+		goto fail;
 	}
 	if (socket_setblockmode(c->fd, 1)) {
 		log_warn("conn_new: socket_setblockmode");
-		conn_free(c);
-		return;
+		goto fail;
 	}
 
 	/* try to turn off TCP Nagle */
@@ -111,6 +108,12 @@ conn_new(struct session *s, struct connection_config *cc)
 	event_set(&c->wev, c->fd, EV_WRITE, conn_write_dispatch, c);
 
 	conn_fsm(c, CONN_EV_CONNECT);
+	return;
+
+fail:
+	conn_free(c);
+	/* no event will come from this connection, so try again later */
+	session_fsm(&s->sev, SESS_EV_START, s->holdTimer ? s->holdTimer : 1);
 }
 
 void
