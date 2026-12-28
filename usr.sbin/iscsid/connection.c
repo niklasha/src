@@ -238,11 +238,6 @@ conn_task_schedule(struct connection *c)
 		task_pdu_cmdsn(t, c->session, p);
 		conn_pdu_write(c, p);
 	}
-	if (t->callback == NULL) {
-		/* no callback, immediate command expecting no answer */
-		conn_task_cleanup(c, t);
-		free(t);
-	}
 }
 
 void
