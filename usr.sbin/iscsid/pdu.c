@@ -481,5 +481,7 @@ pdu_readbuf_set(struct pdu_readbuf *rb, size_t bsize)
 void
 pdu_readbuf_free(struct pdu_readbuf *rb)
 {
+	if (rb->wip != NULL)
+		pdu_free(rb->wip);
 	free(rb->buf);
 }
