@@ -64,21 +64,31 @@ session_cleanup(struct session *s)
 int
 session_shutdown(struct session *s)
 {
+	struct connection *c;
+	int running = 0;
+
 	log_debug("session[%s] going down", s->config.SessionName);
 
 	s->action = SESS_ACT_DOWN;
-	if (s->state & (SESS_INIT | SESS_FREE)) {
-		/* no active session, so do a quick cleanup */
-		struct connection *c;
+	TAILQ_FOREACH(c, &s->connections, entry) {
+		if (c->state & CONN_IN_LOGOUT)
+			return 1;	/* already on the way */
+		if (c->state & CONN_RUNNING)
+			running = 1;
+	}
+
+	taskq_cleanup(&s->tasks);
+	if (!running) {
+		/* no connection to send a logout on, so do a quick cleanup */
+		evtimer_del(&s->sev.ev);
 		while ((c = TAILQ_FIRST(&s->connections)) != NULL)
 			conn_free(c);
+		if (s->state != SESS_INIT)
+			s->state = SESS_FREE;
 		return 0;
 	}
 
-	/* cleanup task queue and issue a logout */
-	taskq_cleanup(&s->tasks);
 	initiator_logout(s, NULL, ISCSI_LOGOUT_CLOSE_SESS);
-
 	return 1;
 }
 
