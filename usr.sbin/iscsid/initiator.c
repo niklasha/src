@@ -503,6 +503,14 @@ initiator_login_cb(struct connection *c, void *arg, struct pdu *p)
 		goto done;
 	}
 
+	if (lresp->status_class != 0) {
+		log_warnx("login to %s refused, status 0x%02x%02x",
+		    log_sockaddr(&c->config.TargetAddr), lresp->status_class,
+		    lresp->status_detail);
+		conn_fail(c);
+		goto done;
+	}
+
 	if (lresp->flags & ISCSI_LOGIN_F_C) {
 		log_warnx("Incomplete login responses are unsupported");
 		conn_fail(c);
