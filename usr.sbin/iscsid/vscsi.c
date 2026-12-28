@@ -223,16 +223,17 @@ vscsi_callback(struct connection *c, void *arg, struct pdu *p)
 	sresp = pdu_getbuf(p, NULL, PDU_HEADER);
 	switch (ISCSI_PDU_OPCODE(sresp->opcode)) {
 	case ISCSI_OP_SCSI_RESPONSE:
+		if (!(sresp->flags & 0x80) || (sresp->flags & 0x06) == 0x06 ||
+		    (sresp->flags & 0x18) == 0x18) {
+			log_debug("vscsi_callback: bad scsi response");
+			/* this also fails the task */
+			conn_fail(c);
+			break;
+		}
 		conn_task_cleanup(c, &t->task);
 		tag = t->tag;
 		free(t);
 
-		if (!(sresp->flags & 0x80) || (sresp->flags & 0x06) == 0x06 ||
-		    (sresp->flags & 0x18) == 0x18) {
-			log_debug("vscsi_callback: bad scsi response");
-			conn_fail(c);
-			break;
-		}
 		/* the connection does work, no need to back off any longer */
 		c->session->holdTimer = 0;
 		size = 0;
