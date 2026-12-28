@@ -183,6 +183,8 @@ main_sig_handler(int sig, short event, void *arg)
 	case SIGTERM:
 	case SIGINT:
 	case SIGHUP:
+		if (evtimer_initialized(&exit_ev))
+			break;		/* already on the way out */
 		initiator_shutdown();
 		evtimer_set(&exit_ev, shutdown_cb, NULL);
 		timerclear(&tv);
