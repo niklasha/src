@@ -288,7 +288,7 @@ sess_do_conn_loggedin(struct session *s, struct sessev *sev)
 int
 sess_do_conn_fail(struct session *s, struct sessev *sev)
 {
-	struct connection *c = sev->conn;
+	struct connection *c = sev->conn, *oc, *nc;
 	int state = SESS_FREE;
 
 	if (sev->conn == NULL) {
@@ -316,6 +316,10 @@ sess_do_conn_fail(struct session *s, struct sessev *sev)
 		conn_free(c);
 		break;
 	case CONN_CLEANUP_WAIT:
+		/* this one keeps the session FAILED, so free the older ones */
+		TAILQ_FOREACH_SAFE(oc, &s->connections, entry, nc)
+			if (oc->state & CONN_IN_CLEANUP)
+				conn_free(oc);
 		break;
 	default:
 		log_warnx("It can only be attributable to human error.");
