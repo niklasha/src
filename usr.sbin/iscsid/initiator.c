@@ -319,6 +319,25 @@ initiator_nop_in_imm(struct connection *c, struct pdu *p)
 	initiator_nop_out(c, p);
 }
 
+/* ping the target, any input will do as answer */
+void
+initiator_ping(struct connection *c)
+{
+	struct iscsi_pdu_nop_out *nopout;
+	struct pdu *p;
+
+	/* a discovery session is only for text requests and the logout */
+	if (c->session->config.SessionType == SESSION_TYPE_DISCOVERY)
+		return;
+
+	if (!(p = pdu_new()) || !(nopout = pdu_gethdr(p)))
+		fatal("initiator_ping");
+	nopout->flags = 0x80;	/* F flag */
+	nopout->itt = htonl(task_new_itt(c->session));
+	nopout->ttt = 0xffffffff;
+	initiator_nop_out(c, p);
+}
+
 int
 conn_is_leading(struct connection *c)
 {

@@ -38,6 +38,8 @@
 
 void	conn_dispatch(int, short, void *);
 void	conn_write_dispatch(int, short, void *);
+void	conn_timeout(int, short, void *);
+void	conn_settimeout(struct connection *, int);
 
 int	c_do_connect(struct connection *, enum c_event);
 int	c_do_login(struct connection *, enum c_event);
@@ -75,6 +77,7 @@ conn_new(struct session *s, struct connection_config *cc)
 	c->sev.sess = s;
 	c->sev.conn = c;
 	evtimer_set(&c->sev.ev, session_fsm_callback, &c->sev);
+	evtimer_set(&c->tev, conn_timeout, c);
 
 	TAILQ_INIT(&c->pdu_w);
 	TAILQ_INIT(&c->tasks);
@@ -121,6 +124,7 @@ conn_free(struct connection *c)
 	event_del(&c->sev.ev);
 	event_del(&c->ev);
 	event_del(&c->wev);
+	evtimer_del(&c->tev);
 	if (c->fd != -1)
 		close(c->fd);
 
@@ -153,6 +157,7 @@ conn_dispatch(int fd, short event, void *arg)
 		return;
 	}
 
+	c->idle = 0;
 	pdu_parse(c);
 }
 
@@ -196,6 +201,58 @@ conn_write_dispatch(int fd, short event, void *arg)
 		if (pdu_pending(c))
 			event_add(&c->wev, NULL);
 	}
+}
+
+void
+conn_settimeout(struct connection *c, int secs)
+{
+	struct timeval tv;
+
+	timerclear(&tv);
+	tv.tv_sec = secs;
+	if (evtimer_add(&c->tev, &tv) == -1)
+		fatal("conn_settimeout");
+}
+
+/*
+ * TCP does not notice that a target is gone as long as there is nothing to
+ * send, and it takes minutes otherwise.  So give up on a connection which is
+ * not established or logged in soon enough.  Once it is logged in send a ping
+ * after two rounds without any input, and give up after the third.
+ */
+void
+conn_timeout(int fd, short event, void *arg)
+{
+	struct connection *c = arg;
+
+	switch (c->state) {
+	case CONN_XPT_WAIT:
+		log_warnx("connect to %s timed out",
+		    log_sockaddr(&c->config.TargetAddr));
+		break;
+	case CONN_IN_LOGIN:
+		log_warnx("login to %s timed out",
+		    log_sockaddr(&c->config.TargetAddr));
+		break;
+	case CONN_IN_LOGOUT:
+		log_warnx("logout from %s timed out",
+		    log_sockaddr(&c->config.TargetAddr));
+		break;
+	case CONN_LOGGED_IN:
+	case CONN_LOGOUT_REQ:
+		if (++c->idle < 3) {
+			if (c->idle == 2)
+				initiator_ping(c);
+			conn_settimeout(c, ISCSID_IDLE_TIME);
+			return;
+		}
+		log_warnx("target %s does not respond, reconnecting",
+		    log_sockaddr(&c->config.TargetAddr));
+		break;
+	default:
+		return;
+	}
+	conn_fail(c);
 }
 
 void
@@ -533,6 +590,7 @@ c_do_connect(struct connection *c, enum c_event ev)
 		if (errno == EINPROGRESS) {
 			event_add(&c->wev, NULL);
 			event_add(&c->ev, NULL);
+			conn_settimeout(c, ISCSID_CONNECT_TIMEOUT);
 			return CONN_XPT_WAIT;
 		} else {
 			log_warn("connect(%s)",
@@ -549,6 +607,7 @@ c_do_connect(struct connection *c, enum c_event ev)
 int
 c_do_login(struct connection *c, enum c_event ev)
 {
+	conn_settimeout(c, ISCSID_LOGIN_TIMEOUT);
 	/* start a login session and hope for the best ... */
 	initiator_login(c);
 	return CONN_IN_LOGIN;
@@ -558,6 +617,7 @@ int
 c_do_loggedin(struct connection *c, enum c_event ev)
 {
 	iscsi_merge_conn_params(&c->active, &c->mine, &c->his);
+	conn_settimeout(c, ISCSID_IDLE_TIME);
 	session_fsm(&c->sev, SESS_EV_CONN_LOGGED_IN, 0);
 
 	return CONN_LOGGED_IN;
@@ -578,6 +638,7 @@ int
 c_do_logout(struct connection *c, enum c_event ev)
 {
 	/* logout is in progress ... */
+	conn_settimeout(c, ISCSID_LOGIN_TIMEOUT);
 	return CONN_IN_LOGOUT;
 }
 
@@ -599,6 +660,7 @@ c_do_fail(struct connection *c, enum c_event ev)
 	/* cleanup events so that the connection does not retrigger */
 	event_del(&c->ev);
 	event_del(&c->wev);
+	evtimer_del(&c->tev);
 	close(c->fd);
 	c->fd = -1;	/* make sure this fd is not closed again */
 
