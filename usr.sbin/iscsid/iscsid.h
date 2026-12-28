@@ -23,7 +23,11 @@
 
 #define ISCSID_BASE_NAME	"iqn.1995-11.org.openbsd.iscsid"
 #define ISCSID_DEF_CONNS	8
-#define ISCSID_HOLD_TIME_MAX	128
+/* all in seconds */
+#define ISCSID_HOLD_TIME_MAX	4	/* between two connection attempts */
+#define ISCSID_CONNECT_TIMEOUT	5
+#define ISCSID_LOGIN_TIMEOUT	15	/* and logout */
+#define ISCSID_IDLE_TIME	5	/* see conn_timeout() */
 
 #define PDU_READ_SIZE		(256 * 1024)
 #define CONTROL_READ_SIZE	8192
@@ -269,6 +273,7 @@ struct session_poll {
 struct connection {
 	struct event		 ev;
 	struct event		 wev;
+	struct event		 tev;
 	struct sessev		 sev;
 	TAILQ_ENTRY(connection)	 entry;
 	struct connection_params mine;
@@ -280,6 +285,7 @@ struct connection {
 	struct taskq		 tasks;
 	struct session		*session;
 	u_int32_t		 expstatsn;
+	int			 idle;	/* timeouts since last read */
 	int			 state;
 	int			 fd;
 	u_int16_t		 cid;	/* connection id */
@@ -343,6 +349,7 @@ void	initiator_login(struct connection *);
 void	initiator_discovery(struct session *);
 void	initiator_logout(struct session *, struct connection *, u_int8_t);
 void	initiator_nop_in_imm(struct connection *, struct pdu *);
+void	initiator_ping(struct connection *);
 char	*default_initiator_name(void);
 
 int	control_init(char *);
@@ -397,6 +404,7 @@ int	socket_setblockmode(int, int);
 const char *log_sockaddr(void *);
 void	kvp_free(struct kvp *);
 
+u_int32_t	task_new_itt(struct session *);
 void	task_init(struct task *, struct session *, int, void *,
 	    void (*)(struct connection *, void *, struct pdu *),
 	    void (*)(void *));

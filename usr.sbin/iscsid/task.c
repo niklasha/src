@@ -37,6 +37,15 @@
  * all connections of a session.
  */
 
+u_int32_t
+task_new_itt(struct session *s)
+{
+	/* skip reserved and maybe bad ITT values */
+	if (s->itt == 0xffffffff || s->itt == 0)
+		s->itt = 1;
+	return s->itt++; /* XXX we could do better here */
+}
+
 void
 task_init(struct task *t, struct session *s, int immediate, void *carg,
     void (*c)(struct connection *, void *, struct pdu *),
@@ -47,10 +56,7 @@ task_init(struct task *t, struct session *s, int immediate, void *carg,
 	t->callback = c;
 	t->failback = f;
 	t->callarg = carg;
-	/* skip reserved and maybe bad ITT values */
-	if (s->itt == 0xffffffff || s->itt == 0)
-		s->itt = 1;
-	t->itt = s->itt++; /* XXX we could do better here */
+	t->itt = task_new_itt(s);
 	t->immediate = immediate;
 }
 
@@ -117,13 +123,15 @@ task_pdu_cb(struct connection *c, struct pdu *p)
 	ipdu = pdu_getbuf(p, NULL, PDU_HEADER);
 	switch (ISCSI_PDU_OPCODE(ipdu->opcode)) {
 	case ISCSI_OP_T_NOP:
-		itt = ntohl(ipdu->itt);
-		if (itt == 0xffffffff) {
+		if (ipdu->itt == 0xffffffff) {
 			/* target issued a ping, must answer back immediately */
 			initiator_nop_in_imm(c, p);
 			break;
 		}
-		/* FALLTHROUGH */
+		/* answer to our ping, conn_dispatch() did all that is needed */
+		c->expstatsn = ntohl(ipdu->cmdsn) + 1;
+		pdu_free(p);
+		break;
 	case ISCSI_OP_LOGIN_RESPONSE:
 	case ISCSI_OP_TEXT_RESPONSE:
 	case ISCSI_OP_LOGOUT_RESPONSE:
