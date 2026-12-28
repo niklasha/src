@@ -1498,6 +1498,11 @@ wdc_atapi_complete(struct channel_softc *chp, struct wdc_xfer *xfer)
 	if (xfer->c_flags & C_POLL_MACHINE)
 		timeout_del(&xfer->atapi_poll_to);
 
+	/* a retry needs the real length, not the zero of the first command */
+	if (xfer->transfer_len != 0)
+		_lto3b(xfer->transfer_len,
+		    ((struct scsi_rw_tape *)&sc_xfer->cmd)->len);
+
 	wdc_free_xfer(chp, xfer);
 	scsi_done(sc_xfer);
 	wdcstart(chp);
