@@ -279,7 +279,6 @@ send_status:
 		}
 		break;
 	case ISCSI_OP_R2T:
-		conn_task_cleanup(c, &t->task);
 		r2t = (struct iscsi_pdu_rt2 *)sresp;
 		off = ntohl(r2t->buffer_offs);
 		size = ntohl(r2t->desired_datalen);
@@ -329,6 +328,7 @@ vscsi_dataout(struct connection *c, struct scsi_task *t, u_int32_t ttt,
 			dout->flags = 0x80; /* XXX magic value: F flag*/
 		/* LUN handling: currently we only do single level LUNs < 256 */
 		dout->lun[1] = t->lun;
+		dout->itt = htonl(t->task.itt);
 		dout->ttt = ttt;
 		dout->datasn = htonl(dsn++);
 		t32 = htonl(size);
@@ -340,9 +340,12 @@ vscsi_dataout(struct connection *c, struct scsi_task *t, u_int32_t ttt,
 
 		vscsi_data(VSCSI_DATA_WRITE, t->tag, buf, size);
 		pdu_addbuf(p, buf, size, PDU_DATA);
-		task_pdu_add(&t->task, p);
+		/*
+		 * Do not queue this as a task, the target may need the data
+		 * before it does anything about the next command.
+		 */
+		conn_pdu_write(c, p);
 	}
-	conn_task_issue(c, &t->task);
 }
 
 struct vscsi_stats *
