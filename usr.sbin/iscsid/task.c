@@ -120,7 +120,6 @@ task_pdu_cb(struct connection *c, struct pdu *p)
 		itt = ntohl(ipdu->itt);
 		if (itt == 0xffffffff) {
 			/* target issued a ping, must answer back immediately */
-			c->expstatsn = ntohl(ipdu->cmdsn) + 1;
 			initiator_nop_in_imm(c, p);
 			break;
 		}
@@ -132,7 +131,14 @@ task_pdu_cb(struct connection *c, struct pdu *p)
 	case ISCSI_OP_R2T:
 	case ISCSI_OP_DATA_IN:
 		itt = ntohl(ipdu->itt);
-		c->expstatsn = ntohl(ipdu->cmdsn) + 1;
+		/*
+		 * Only a PDU with a status has a StatSN of its own.  R2T has
+		 * none, and Data-In only if the S flag is set.
+		 */
+		if (ISCSI_PDU_OPCODE(ipdu->opcode) != ISCSI_OP_R2T &&
+		    (ISCSI_PDU_OPCODE(ipdu->opcode) != ISCSI_OP_DATA_IN ||
+		    ipdu->flags & 1))
+			c->expstatsn = ntohl(ipdu->cmdsn) + 1;
 
 		/* XXX for now search the task on the connection queue
 		   later on this should be moved to a per session RB tree but
