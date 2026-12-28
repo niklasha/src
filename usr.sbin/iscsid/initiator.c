@@ -633,15 +633,20 @@ initiator_logout_cb(struct connection *c, void *arg, struct pdu *p)
 	    loresp->response, ntohs(loresp->time2wait),
 	    ntohs(loresp->time2retain));
 
+	/* the session is over, whatever the target says.  tl->c is not set */
+	if (tl->reason == ISCSI_LOGOUT_CLOSE_SESS) {
+		if (loresp->response != ISCSI_LOGOUT_RESP_SUCCESS)
+			log_warnx("%s: logout failed, response %d",
+			    c->session->config.SessionName, loresp->response);
+		conn_fsm(c, CONN_EV_LOGGED_OUT);
+		session_fsm(&c->session->sev, SESS_EV_CLOSED, 0);
+		goto done;
+	}
+
 	switch (loresp->response) {
 	case ISCSI_LOGOUT_RESP_SUCCESS:
-		if (tl->reason == ISCSI_LOGOUT_CLOSE_SESS) {
-			conn_fsm(c, CONN_EV_LOGGED_OUT);
-			session_fsm(&c->session->sev, SESS_EV_CLOSED, 0);
-		} else {
-			conn_fsm(tl->c, CONN_EV_LOGGED_OUT);
-			session_fsm(&tl->c->sev, SESS_EV_CONN_CLOSED, 0);
-		}
+		conn_fsm(tl->c, CONN_EV_LOGGED_OUT);
+		session_fsm(&tl->c->sev, SESS_EV_CONN_CLOSED, 0);
 		break;
 	case ISCSI_LOGOUT_RESP_UNKN_CID:
 		/* connection ID not found, retry will not help */
@@ -658,7 +663,7 @@ initiator_logout_cb(struct connection *c, void *arg, struct pdu *p)
 		pdu_free(p);
 		return;
 	}
-
+done:
 	conn_task_cleanup(c, &tl->task);
 	free(tl);
 	pdu_free(p);
