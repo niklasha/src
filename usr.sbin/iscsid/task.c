@@ -113,6 +113,36 @@ task_pdu_cmdsn(struct task *t, struct session *s, struct pdu *p)
 	}
 }
 
+/*
+ * Can the connection go on after this Reject?  That is so if nothing waits for
+ * an answer to the rejected PDU.  A running command may never get one.
+ */
+static int
+task_reject_harmless(struct connection *c, struct pdu *p)
+{
+	struct iscsi_pdu *rejected;
+	struct task *t;
+	size_t n;
+
+	/* the data is the header of the rejected PDU */
+	rejected = pdu_getbuf(p, &n, PDU_DATA);
+	if (rejected == NULL || n < sizeof(*rejected))
+		return 0;
+
+	switch (ISCSI_PDU_OPCODE(rejected->opcode)) {
+	case ISCSI_OP_I_NOP:
+		return 1;
+	case ISCSI_OP_SCSI_REQUEST:
+	case ISCSI_OP_DATA_OUT:
+		TAILQ_FOREACH(t, &c->tasks, entry)
+			if (t->itt == ntohl(rejected->itt))
+				return 0;
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 void
 task_pdu_cb(struct connection *c, struct pdu *p)
 {
@@ -162,6 +192,15 @@ task_pdu_cb(struct connection *c, struct pdu *p)
 			log_pdu(p, 1);
 			pdu_free(p);
 		}
+		break;
+	case ISCSI_OP_REJECT:
+		c->expstatsn = ntohl(ipdu->cmdsn) + 1;
+		log_warnx("target %s rejected a request, reason 0x%02x",
+		    log_sockaddr(&c->config.TargetAddr),
+		    ((struct iscsi_pdu_reject *)ipdu)->reason);
+		if (!task_reject_harmless(c, p))
+			conn_fail(c);
+		pdu_free(p);
 		break;
 	default:
 		log_warnx("not handled yet. fix me");
