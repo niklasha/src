@@ -148,7 +148,7 @@ initiator_new_session(u_int8_t st)
 	evtimer_set(&s->sev.ev, session_fsm_callback, &s->sev);
 
 	if (st == SESSION_TYPE_DISCOVERY)
-		s->target = 0;
+		s->target = -1;		/* unknown to the kernel */
 	else
 		s->target = initiator->target++;
 

@@ -259,6 +259,12 @@ iscsid_ctrl_dispatch(void *ch, struct pdu *pdu)
 				control_compose(ch, CTRL_FAILURE, NULL, 0);
 				goto done;
 			}
+		} else if (s->config.SessionType != sc->SessionType) {
+			/* only a normal session is a target for the kernel */
+			log_warnx("%s: can not change the type of a session",
+			    s->config.SessionName);
+			control_compose(ch, CTRL_FAILURE, NULL, 0);
+			break;
 		}
 
 		session_config(s, sc);
