@@ -79,6 +79,7 @@ enum x86_opcode_type {
 	OP_ADD,
 	OP_AND,
 	OP_CMP,
+	OP_CMPS,
 	OP_IN,
 	OP_INS,
 	OP_MOV,
