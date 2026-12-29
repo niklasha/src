@@ -1,9 +1,10 @@
 /*	$OpenBSD$	*/
 
 /*
- * Drive the READ(10) handler of vmd's emulated CD-ROM with a small disc
- * held in memory and a hand-built descriptor chain, and check what lands
- * in guest memory, what is left alone, and whether the request completes.
+ * Drive the READ(10) and READ(6) handlers of vmd's emulated CD-ROM with a
+ * small disc held in memory and a hand-built descriptor chain, and check what
+ * lands in guest memory, what is left alone, and whether the request
+ * completes.
  */
 
 #include <sys/types.h>
@@ -17,19 +18,25 @@
 
 #include "vioscsi.c"
 
-#define NBLOCKS		8		/* blocks on the disc */
+#define NBLOCKS		260		/* blocks on the disc */
 #define QSIZE		8		/* descriptors in the table */
 #define REQ		5		/* descriptor holding the request */
 #define UNUSED		0xa5		/* used ring nobody wrote to */
 #define GUESTBASE	0x10000		/* guest-physical address of guest[] */
 #define STATUSLEN	256		/* room for the status response */
-#define DATALEN		(4 * VIOSCSI_BLOCK_SIZE_CDROM)
+#define GAP		512		/* between two data descriptors */
+#define DATALEN		(258 * VIOSCSI_BLOCK_SIZE_CDROM)
 #define DATA		(GUESTBASE + STATUSLEN)
 #define FILL		0xaa		/* guest memory nobody wrote to */
 #define LBA		1		/* first block read by every case */
 
+#ifndef MINIMUM
+#define MINIMUM(a, b)	(((a) < (b)) ? (a) : (b))
+#endif
+
 static uint8_t	disc[NBLOCKS * VIOSCSI_BLOCK_SIZE_CDROM];
 static uint8_t	guest[STATUSLEN + DATALEN];
+static uint8_t	expected[DATALEN];
 
 int
 write_mem(paddr_t dst, const void *buf, size_t len)
@@ -79,6 +86,7 @@ static const struct test {
 	int		 ndesc;		/* how many of them are chained */
 	int		 ret;		/* expected return value */
 	size_t		 copied;	/* expected bytes of disc data */
+	int		 six;		/* READ(6) instead of READ(10) */
 } tests[] = {
 	/* One descriptor of exactly the size of the data. */
 	{ "single",	2, { 4096 },		1, 1, 4096 },
@@ -96,6 +104,15 @@ static const struct test {
 	 */
 	{ "zero",	1, { 0 },		1, 0, 0 },
 	{ "zero-later",	1, { 1000, 0 },		2, 0, 1000 },
+	/* So does a chain that ends before the data does. */
+	{ "short",	2, { 1000, 2048 },	2, 0, 3048 },
+
+	/* The same for READ(6), where a length of 0 means 256 blocks. */
+	{ "six-single",	2, { 4096 },		1, 1, 4096, 1 },
+	{ "six-chunks",	2, { 1000, 3000, 96 },	3, 1, 4096, 1 },
+	{ "six-later-long", 1, { 1000, 2048 },	2, 1, 2048, 1 },
+	{ "six-short",	2, { 1000, 2048 },	2, 0, 3048, 1 },
+	{ "six-256",	0, { 4096, 520192 },	2, 1, 524288, 1 },
 };
 
 static void
@@ -110,8 +127,9 @@ run(const struct test *t)
 	struct vring_avail *avail;
 	struct vring_used *used;
 	struct scsi_rw_10 *cdb;
+	struct scsi_rw *cdb6;
 	uint64_t gpa = DATA;
-	size_t i, usedsz;
+	size_t done, i, n, usedsz;
 	int d, ret;
 
 	for (i = 0; i < sizeof(disc); i++)
@@ -150,14 +168,21 @@ run(const struct test *t)
 			desc[2 + d].flags |= VRING_DESC_F_NEXT;
 			desc[2 + d].next = 2 + d + 1;
 		}
-		gpa += t->len[d];
+		gpa += t->len[d] + GAP;
 	}
 
 	memset(&req, 0, sizeof(req));
-	cdb = (struct scsi_rw_10 *)req.cdb;
-	cdb->opcode = READ_10;
-	_lto4b(LBA, cdb->addr);
-	_lto2b(t->blocks, cdb->length);
+	if (t->six) {
+		cdb6 = (struct scsi_rw *)req.cdb;
+		cdb6->opcode = READ_COMMAND;
+		_lto3b(LBA, cdb6->addr);
+		cdb6->length = t->blocks;
+	} else {
+		cdb = (struct scsi_rw_10 *)req.cdb;
+		cdb->opcode = READ_10;
+		_lto4b(LBA, cdb->addr);
+		_lto2b(t->blocks, cdb->length);
+	}
 
 	memset(&acct, 0, sizeof(acct));
 	acct.desc = desc;
@@ -166,14 +191,21 @@ run(const struct test *t)
 	acct.req_idx = REQ;
 	acct.req_desc = &desc[REQ];
 
-	ret = vioscsi_handle_read_10(&dev, &vq, &req, &acct);
+	if (t->six)
+		ret = vioscsi_handle_read_6(&dev, &vq, &req, &acct);
+	else
+		ret = vioscsi_handle_read_10(&dev, &vq, &req, &acct);
 	assert(ret == t->ret);
 
-	/* The data, then memory that must not have been touched. */
-	assert(memcmp(guest + STATUSLEN,
-	    disc + LBA * VIOSCSI_BLOCK_SIZE_CDROM, t->copied) == 0);
-	for (i = STATUSLEN + t->copied; i < sizeof(guest); i++)
-		assert(guest[i] == FILL);
+	/* The data where the descriptors are, and nothing anywhere else. */
+	memset(expected, FILL, sizeof(expected));
+	for (d = 0, done = 0; d < t->ndesc; d++, done += n) {
+		n = MINIMUM(t->len[d], t->copied - done);
+		memcpy(expected + (desc[2 + d].addr - DATA),
+		    disc + LBA * VIOSCSI_BLOCK_SIZE_CDROM + done, n);
+	}
+	assert(done == t->copied);
+	assert(memcmp(guest + STATUSLEN, expected, sizeof(expected)) == 0);
 
 	/* The status response says the command worked. */
 	memcpy(&resp, guest, sizeof(resp));
