@@ -57,6 +57,18 @@
 #define PSP_NODE		"/dev/psp"
 #define VM_DEFAULT_BIOS		"/etc/firmware/vmm-bios"
 #define VM_DEFAULT_KERNEL	"/bsd"
+
+/*
+ * UEFI variables live in a flash chip right below the firmware code. The two
+ * together fill the last 4 MiB below 4 GiB.
+ */
+#define VM_NVRAM_BASE		0xffc00000UL
+#define VM_NVRAM_SIZE		0x84000UL
+#define VM_NVRAM_CODE_SIZE	(MB(4) - VM_NVRAM_SIZE)
+#define VM_NVRAM_SIG		"_FVH"	/* firmware volume header */
+#define VM_NVRAM_SIG_OFFSET	0x28
+#define VM_NVRAM_SPARE_OFFSET	(VM_NVRAM_SIZE / 2)
+
 #define VM_DEFAULT_DEVICE	"hd0a"
 #define VM_BOOT_CONF		"/etc/boot.conf"
 #define VM_NAME_MAX		64
@@ -111,6 +123,8 @@
 #define VMD_CDROM_MISSING	1005
 #define VMD_CDROM_INVALID	1006
 #define VMD_PARENT_INVALID	1007
+#define VMD_NVRAM_MISSING	1008
+#define VMD_NVRAM_INVALID	1009
 
 #define IMSG_AGENTX_PEERID	(uint32_t)-2
 
@@ -185,6 +199,8 @@ enum imsg_type {
 	IMSG_VMDOP_DEV_LAUNCH_FD_ASYNC,	/* VM->VMM->PARENT, + 1 fd (async) */
 	IMSG_VMDOP_DEV_LAUNCH_RESPONSE,	/* PARENT->VMM->VM, status only */
 	IMSG_VMDOP_DEV_REAP_REQUEST,	/* VMM->PARENT, reap a vm's dev pid */
+	/* Also at the end to keep the values known to vmctl. */
+	IMSG_VMDOP_START_VM_NVRAM,
 };
 
 /* Remaining messages in a multipart START request identify the same launch. */
@@ -424,6 +440,8 @@ struct vmd_vm {
 
 	int			 vm_kernel;
 	char			*vm_kernel_path; /* Used by vm.conf. */
+	int			 vm_nvram;
+	char			*vm_nvram_path;	/* Used by vm.conf. */
 
 	/* Device and disk image file descriptors */
 	int			 vm_cdrom;
@@ -715,6 +733,7 @@ int	 config_getvm(struct privsep *, struct imsg *,
 int	 config_getdisk(struct privsep *, struct imsg *, unsigned int);
 int	 config_getif(struct privsep *, struct imsg *, unsigned int);
 int	 config_getcdrom(struct privsep *, struct imsg *);
+int	 config_getnvram(struct privsep *, struct imsg *);
 
 /* vm_agentx.c */
 void vm_agentx(struct privsep *, struct privsep_proc *);

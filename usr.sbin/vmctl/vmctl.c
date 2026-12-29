@@ -259,6 +259,16 @@ vm_start_complete(struct imsg *imsg, int *ret, int autoconnect)
 				    "file");
 				*ret = ENOENT;
 				break;
+			case VMD_NVRAM_MISSING:
+				warnx("could not open the nvram file");
+				*ret = ENOENT;
+				break;
+			case VMD_NVRAM_INVALID:
+				warnx("nvram needs a copy of the UEFI "
+				    "variable file and the UEFI code image "
+				    "as boot image");
+				*ret = EINVAL;
+				break;
 			case VMD_PARENT_INVALID:
 				warnx("invalid template");
 				*ret = EINVAL;

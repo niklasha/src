@@ -332,6 +332,20 @@ Memory size of the VM in bytes, rounded to megabytes.
 A scale multiplier can be used as described in
 .Xr scan_scaled 3 .
 The default is 512M.
+.It Ic nvram Ar path
+File in which a VM booted with UEFI firmware keeps its UEFI variables,
+such as the boot order.
+Without it, they are lost whenever the VM is started or reboots.
+The file must be a copy of
+.Pa /etc/firmware/vmm-uefi-vars
+made for this VM alone, and
+.Ic boot
+must name
+.Pa /etc/firmware/vmm-uefi-code :
+.Bd -literal -offset indent
+boot "/etc/firmware/vmm-uefi-code"
+nvram "/var/vmm/vm1.nvram"
+.Ed
 .It Ic owner Ar user : Ns Ar group
 Set the owner of the VM to the specified
 .Ar user

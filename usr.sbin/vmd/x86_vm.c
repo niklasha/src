@@ -37,6 +37,7 @@
 
 #include "acpi.h"
 #include "atomicio.h"
+#include "cfiflash.h"
 #include "fw_cfg.h"
 #include "i82093aa.h"
 #include "i8253.h"
@@ -192,7 +193,7 @@ create_memory_map(struct vmd_vm *vm)
 {
 	struct vmop_create_params *vmc = &vm->vm_params;
 	size_t len, mem_bytes;
-	size_t above_1m = 0, above_4g = 0;
+	size_t above_1m = 0, above_4g = 0, i;
 
 	mem_bytes = vmc->vmc_memranges[0].vmr_size;
 	vmc->vmc_nmemranges = 0;
@@ -265,19 +266,33 @@ create_memory_map(struct vmd_vm *vm)
 	    PCI_MMIO_BAR_BASE + 1;
 	vmc->vmc_memranges[4].vmr_type = VM_MEM_MMIO;
 
-	/* Sixth region: 2nd copy of BIOS above MMIO ending at 4GB */
-	vmc->vmc_memranges[5].vmr_gpa = PCI_MMIO_BAR_END + 1;
-	vmc->vmc_memranges[5].vmr_size = MB(4);
-	vmc->vmc_memranges[5].vmr_type = VM_MEM_RESERVED;
+	/*
+	 * Sixth region: 2nd copy of BIOS above MMIO ending at 4GB. If there
+	 * is a flash chip for the UEFI variables, it takes the first part.
+	 */
+	i = 5;
+	if (vm->vm_nvram != -1) {
+		vmc->vmc_memranges[i].vmr_gpa = VM_NVRAM_BASE;
+		vmc->vmc_memranges[i].vmr_size = VM_NVRAM_SIZE;
+		vmc->vmc_memranges[i].vmr_type = VM_MEM_MMIO;
+		i++;
+		vmc->vmc_memranges[i].vmr_gpa = VM_NVRAM_BASE + VM_NVRAM_SIZE;
+		vmc->vmc_memranges[i].vmr_size = VM_NVRAM_CODE_SIZE;
+	} else {
+		vmc->vmc_memranges[i].vmr_gpa = PCI_MMIO_BAR_END + 1;
+		vmc->vmc_memranges[i].vmr_size = MB(4);
+	}
+	vmc->vmc_memranges[i].vmr_type = VM_MEM_RESERVED;
+	i++;
 
-	/* Seventh region: any remainder above 4GB */
+	/* Last region: any remainder above 4GB */
 	if (above_4g > 0) {
-		vmc->vmc_memranges[6].vmr_gpa = GB(4);
-		vmc->vmc_memranges[6].vmr_size = above_4g;
-		vmc->vmc_memranges[6].vmr_type = VM_MEM_RAM;
-		vmc->vmc_nmemranges = 7;
-	} else
-		vmc->vmc_nmemranges = 6;
+		vmc->vmc_memranges[i].vmr_gpa = GB(4);
+		vmc->vmc_memranges[i].vmr_size = above_4g;
+		vmc->vmc_memranges[i].vmr_type = VM_MEM_RAM;
+		i++;
+	}
+	vmc->vmc_nmemranges = i;
 }
 
 int
@@ -455,6 +470,8 @@ init_emulated_hw(struct vmd_vm *vm, int child_cdrom,
 	if (mmio_dev_add(PCI_MMIO_BAR_BASE, PCI_MMIO_BAR_END,
 	    pci_handle_mmio) != 0)
 		fatalx("%s: cannot register PCI MMIO window", __func__);
+	if (vm->vm_nvram != -1 && cfiflash_init(vm->vm_nvram) != 0)
+		return (1);
 	i82093aa_init(vmc->vmc_ncpus);
 	for (i = 0; i < vmc->vmc_ncpus; i++)
 		lapic_init(i);

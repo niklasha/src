@@ -134,6 +134,7 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	/* Validate every START fragment before it can alter a registration. */
 	switch (type) {
 	case IMSG_VMDOP_START_VM_CDROM:
+	case IMSG_VMDOP_START_VM_NVRAM:
 	case IMSG_VMDOP_START_VM_DISK:
 	case IMSG_VMDOP_START_VM_IF:
 	case IMSG_VMDOP_START_VM_END:
@@ -163,6 +164,13 @@ vmm_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		break;
 	case IMSG_VMDOP_START_VM_CDROM:
 		res = config_getcdrom(ps, imsg);
+		if (res == -1) {
+			res = errno;
+			cmd = IMSG_VMDOP_START_VM_RESPONSE;
+		}
+		break;
+	case IMSG_VMDOP_START_VM_NVRAM:
+		res = config_getnvram(ps, imsg);
 		if (res == -1) {
 			res = errno;
 			cmd = IMSG_VMDOP_START_VM_RESPONSE;
@@ -856,6 +864,7 @@ vmm_start_vm(struct imsg *imsg, uint32_t *id, pid_t *pid)
 		/* Send the details over the pipe to the child. */
 		memcpy(&vm_copy, vm, sizeof(vm_copy));
 		vm_copy.vm_kernel_path = NULL;
+		vm_copy.vm_nvram_path = NULL;
 		bzero(&vm_copy.vm_entry, sizeof(vm_copy.vm_entry));
 		bzero(&vm_copy.vm_iev, sizeof(vm_copy.vm_iev));
 		for (i = 0; i < nitems(vm_copy.vm_ifs); i++) {
@@ -888,6 +897,8 @@ vmm_start_vm(struct imsg *imsg, uint32_t *id, pid_t *pid)
 			vm->vm_kernel = -1;
 		if (close_fd(vm->vm_cdrom) == 0)
 			vm->vm_cdrom = -1;
+		if (close_fd(vm->vm_nvram) == 0)
+			vm->vm_nvram = -1;
 		if (close_fd(vm->vm_tty) == 0)
 			vm->vm_tty = -1;
 

@@ -96,6 +96,7 @@ enum vm_disk_fmt parse_format(const char *);
 static struct vmop_create_params vmc;
 static struct vmd_switch	*vsw;
 static char			*kernel = NULL;
+static char			*nvram = NULL;
 static char			 vsw_type[IF_NAMESIZE];
 static int			 vmc_disable;
 static size_t			 vmc_nnics;
@@ -130,7 +131,8 @@ typedef struct {
 %token	INCLUDE ERROR
 %token	ADD AGENTX ALLOW BOOT CDROM CONTEXT CPUS DEVICE DISABLE DISK DOWN ENABLE
 %token	FORMAT GROUP
-%token	INET6 INSTANCE INTERFACE LLADDR LOCAL LOCKED MEMORY NET NIFS OWNER
+%token	INET6 INSTANCE INTERFACE LLADDR LOCAL LOCKED MEMORY NET NIFS NVRAM
+%token	OWNER
 %token	PATH PREFIX RDOMAIN SIZE SOCKET SWITCH UP VM VMID STAGGERED START
 %token  PARALLEL DELAY SEV SEVES
 %token	SHARE TAG
@@ -393,6 +395,8 @@ vm		: VM string vm_instance		{
 					    vmc.vmc_name, strerror(errno));
 					free(kernel);
 					kernel = NULL;
+					free(nvram);
+					nvram = NULL;
 					YYERROR;
 				} else {
 					if (vmc_disable)
@@ -409,11 +413,16 @@ vm		: VM string vm_instance		{
 				free(vm->vm_kernel_path);
 				vm->vm_kernel_path = kernel;
 				kernel = NULL;
+				free(vm->vm_nvram_path);
+				vm->vm_nvram_path = nvram;
+				nvram = NULL;
 				vm->vm_kernel = -1;
 				vm->vm_from_config = 1;
 			}
 			free(kernel);
 			kernel = NULL;
+			free(nvram);
+			nvram = NULL;
 		}
 		;
 
@@ -515,6 +524,26 @@ vm_opts		: disable			{
 				yyerror("malloc");
 			memcpy(kernel, &path, sizeof(path));
 			vmc.vmc_flags |= VMOP_CREATE_KERNEL;
+		}
+		| NVRAM string			{
+			char	 path[PATH_MAX];
+
+			if (nvram != NULL) {
+				yyerror("nvram specified more than once");
+				free($2);
+				YYERROR;
+			}
+			if (realpath($2, path) == NULL) {
+				yyerror("nvram path not found: %s",
+				    strerror(errno));
+				free($2);
+				YYERROR;
+			}
+			free($2);
+			if ((nvram = strdup(path)) == NULL) {
+				yyerror("strdup");
+				YYERROR;
+			}
 		}
 		| BOOT DEVICE bootdevice	{
 			vmc.vmc_bootdevice = $3;
@@ -913,6 +942,7 @@ lookup(char *s)
 		{ "maproot",		MAPROOT },
 		{ "memory",		MEMORY },
 		{ "net",		NET },
+		{ "nvram",		NVRAM },
 		{ "owner",		OWNER },
 		{ "parallel",		PARALLEL },
 		{ "path",		PATH },

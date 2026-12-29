@@ -1975,6 +1975,10 @@ vm_stop(struct vmd_vm *vm, int keeptty, const char *caller)
 		close(vm->vm_kernel);
 		vm->vm_kernel = -1;
 	}
+	if (vm->vm_nvram != -1) {
+		close(vm->vm_nvram);
+		vm->vm_nvram = -1;
+	}
 	if (vm->vm_cdrom != -1) {
 		close(vm->vm_cdrom);
 		vm->vm_cdrom = -1;
@@ -2001,6 +2005,7 @@ vm_remove(struct vmd_vm *vm, const char *caller)
 
 	vm_stop(vm, 0, caller);
 	free(vm->vm_kernel_path);
+	free(vm->vm_nvram_path);
 	free(vm);
 }
 
@@ -2145,6 +2150,7 @@ vm_register(struct privsep *ps, struct vmop_create_params *vmc,
 	vm->vm_tty = -1;
 	vm->vm_fd = -1;
 	vm->vm_kernel = -1;
+	vm->vm_nvram = -1;
 	vm->vm_state &= ~VM_STATE_PAUSED;
 
 	if (vmc->vmc_kernel > -1)
@@ -2775,6 +2781,10 @@ vm_start_errstr(int error)
 		return ("cannot open disk image");
 	case VMD_CDROM_MISSING:
 		return ("cannot open cdrom image");
+	case VMD_NVRAM_MISSING:
+		return ("cannot open nvram file");
+	case VMD_NVRAM_INVALID:
+		return ("nvram file or boot image is not usable for UEFI variables");
 	}
 	if (error > 0)
 		return (strerror(error));

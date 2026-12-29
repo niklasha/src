@@ -111,10 +111,13 @@ fw_cfg_init(struct vmop_create_params *vmc)
 	memset(&e820, 0, sizeof(e820));
 	for (i = 0, j = 0; i < vmc->vmc_nmemranges; i++) {
 		struct vm_mem_range *range = &vmc->vmc_memranges[i];
-		if (range->vmr_type == VM_MEM_MMIO) {
-			/* Create a hole for MMIO regions. */
+		/*
+		 * Create a hole for MMIO regions, except for the flash chip:
+		 * the guest has to stay away from it.
+		 */
+		if (range->vmr_type == VM_MEM_MMIO &&
+		    range->vmr_gpa != VM_NVRAM_BASE)
 			continue;
-		}
 		bios_memmap_t *entry = &e820[j++];
 		entry->addr = range->vmr_gpa;
 		entry->size = range->vmr_size;

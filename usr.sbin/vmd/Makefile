@@ -11,7 +11,7 @@ SRCS+=		vionet.c viofs.c
 .if ${MACHINE} == "amd64"
 SRCS+=		i8253.c i8259.c fw_cfg.c loadfile_elf.c mc146818.c ns8250.c
 SRCS+=		x86_vm.c x86_mmio.c acpi.c
-SRCS+=		x86_mmu.c
+SRCS+=		x86_mmu.c cfiflash.c
 SRCS+=		psp.c sev.c
 SRCS+=		i82093aa.c lapic.c
 .endif # amd64
