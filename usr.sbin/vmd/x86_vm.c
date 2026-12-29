@@ -1326,6 +1326,10 @@ hvaddr_mem(paddr_t gpa, size_t len)
 void
 vcpu_assert_irq(int fd, uint32_t vcpu_id, int irq)
 {
+	/* A PCI device whose interrupt line is not connected. */
+	if (irq == 0xFF)
+		return;
+
 	i8259_assert_irq(irq);
 	i82093aa_assert_pin(irq);
 
@@ -1351,6 +1355,9 @@ vcpu_assert_irq(int fd, uint32_t vcpu_id, int irq)
 void
 vcpu_deassert_irq(int fd, uint32_t vcpu_id, int irq)
 {
+	if (irq == 0xFF)
+		return;
+
 	i8259_deassert_irq(irq);
 	i82093aa_deassert_pin(irq);
 
