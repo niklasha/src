@@ -16,6 +16,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -64,7 +65,9 @@ static int	vcpu_exit_reset(struct vm_run_params *);
 static int	vcpu_exit_eptviolation(struct vm_run_params *);
 static int	vcpu_exit_apicbase(struct vm_run_params *);
 static int	vcpu_exit_x2apic(struct vm_run_params *);
-static void	vcpu_exit_inout(struct vm_run_params *);
+static int	vcpu_exit_inout(struct vm_run_params *);
+static int	vcpu_exit_inout_string(struct vm_run_params *);
+static int	inout_string_decode(struct vm_exit *, int, int *, int *);
 
 extern struct vmd_vm	*current_vm;
 extern int		 con_fd;
@@ -536,31 +539,19 @@ vcpu_exit_reset(struct vm_run_params *vrp)
  *
  * Parameters:
  *  vrp: vcpu run parameters containing guest state for this exit
+ *
+ * Return values:
+ *  0: the exit was handled
+ *  Non-zero: a string instruction could not be emulated
  */
-void
+static int
 vcpu_exit_inout(struct vm_run_params *vrp)
 {
 	struct vm_exit *vei = vrp->vrp_exit;
 	uint8_t intr = 0xFF;
 
-	if (vei->vei.vei_rep || vei->vei.vei_string) {
-#ifdef MMIO_DEBUG
-		log_info("%s: %s%s%s %d-byte, enc=%d, data=0x%08x, port=0x%04x",
-		    __func__,
-		    vei->vei.vei_rep == 0 ? "" : "REP ",
-		    vei->vei.vei_dir == VEI_DIR_IN ? "IN" : "OUT",
-		    vei->vei.vei_string == 0 ? "" : "S",
-		    vei->vei.vei_size, vei->vei.vei_encoding,
-		    vei->vei.vei_data, vei->vei.vei_port);
-		log_info("%s: ECX = 0x%llx, RDX = 0x%llx, RSI = 0x%llx",
-		    __func__,
-		    vei->vrs.vrs_gprs[VCPU_REGS_RCX],
-		    vei->vrs.vrs_gprs[VCPU_REGS_RDX],
-		    vei->vrs.vrs_gprs[VCPU_REGS_RSI]);
-#endif /* MMIO_DEBUG */
-		fatalx("%s: can't emulate REP prefixed IN(S)/OUT(S)",
-		    __func__);
-	}
+	if (vei->vei.vei_string)
+		return (vcpu_exit_inout_string(vrp));
 
 	if (ioports_map[vei->vei.vei_port] != NULL)
 		intr = ioports_map[vei->vei.vei_port](vrp);
@@ -571,6 +562,255 @@ vcpu_exit_inout(struct vm_run_params *vrp)
 
 	if (intr != 0xFF)
 		vcpu_assert_irq(current_vm->vm_fd, vrp->vrp_vcpu_id, intr);
+
+	return (0);
+}
+
+/*
+ * inout_string_decode
+ *
+ * Find the address size and the source segment of an INS or OUTS instruction.
+ * The exit has everything else, but not these, so look at the prefixes.
+ *
+ * Parameters:
+ *  exit: exit information of the string instruction
+ *  longmode: non-zero if the vcpu runs 64-bit code
+ *  addrsize: returns the address size in bytes
+ *  sreg: returns the segment register used by OUTS
+ *
+ * Return values:
+ *  0: success
+ *  Non-zero: the instruction could not be read or is not INS or OUTS
+ */
+static int
+inout_string_decode(struct vm_exit *exit, int longmode, int *addrsize,
+    int *sreg)
+{
+	struct vcpu_segment_info *cs = &exit->vrs.vrs_sregs[VCPU_REGS_CS];
+	uint64_t pa, va;
+	uint8_t insn[15];
+	size_t i, len = exit->vei.vei_insn_len;
+	int alt, ret;
+
+	if (longmode) {
+		*addrsize = 8;
+		alt = 4;
+	} else if (cs->vsi_ar & CS_D) {
+		*addrsize = 4;
+		alt = 2;
+	} else {
+		*addrsize = 2;
+		alt = 4;
+	}
+	*sreg = VCPU_REGS_DS;
+
+	if (len == 0 || len > sizeof(insn))
+		return (EINVAL);
+
+	va = exit->vrs.vrs_gprs[VCPU_REGS_RIP];
+	if (!longmode)
+		va = (uint32_t)(cs->vsi_base + va);
+
+	for (i = 0; i < len; i++) {
+		/* The instruction may straddle a page boundary. */
+		if (i == 0 || ((va + i) & PAGE_MASK) == 0) {
+			ret = translate_gva(exit, va + i, &pa, PROT_EXEC);
+			if (ret != 0)
+				return (ret);
+		} else
+			pa++;
+		ret = read_mem(pa, &insn[i], 1);
+		if (ret != 0)
+			return (ret);
+
+		switch (insn[i]) {
+		case LEG_4_ADDRSZ:
+			*addrsize = alt;
+			break;
+		case LEG_2_CS:
+			*sreg = VCPU_REGS_CS;
+			break;
+		case LEG_2_SS:
+			*sreg = VCPU_REGS_SS;
+			break;
+		case LEG_2_DS:
+			*sreg = VCPU_REGS_DS;
+			break;
+		case LEG_2_ES:
+			*sreg = VCPU_REGS_ES;
+			break;
+		case LEG_2_FS:
+			*sreg = VCPU_REGS_FS;
+			break;
+		case LEG_2_GS:
+			*sreg = VCPU_REGS_GS;
+			break;
+		case 0x6C:		/* INSB */
+		case 0x6D:		/* INSW/INSD */
+		case 0x6E:		/* OUTSB */
+		case 0x6F:		/* OUTSW/OUTSD */
+			return (0);
+		default:
+			/* Other prefixes are already part of the exit. */
+			break;
+		}
+	}
+
+	return (EINVAL);
+}
+
+/*
+ * vcpu_exit_inout_string
+ *
+ * Emulate INS and OUTS, with or without a REP prefix, one element at a time
+ * with the handler of the port. No more than a page is moved in one exit: the
+ * instruction is then restarted, so that the vcpu can take interrupts.
+ *
+ * On its way back to the guest vmm(4) only takes RIP, and RAX for an IN, from
+ * the exit of a port access. The registers which a string instruction changes
+ * are therefore written with VMM_IOC_WRITEREGS.
+ *
+ * Parameters:
+ *  vrp: vcpu run parameters containing guest state for this exit
+ *
+ * Return values:
+ *  0: success
+ *  Non-zero: the instruction or its memory operand could not be accessed
+ */
+static int
+vcpu_exit_inout_string(struct vm_run_params *vrp)
+{
+	struct vm_exit *exit = vrp->vrp_exit;
+	struct vcpu_reg_state *vrs = &exit->vrs;
+	struct vm_rwregs_params vrwp;
+	io_fn_t fn = ioports_map[exit->vei.vei_port];
+	uint64_t *idxreg, base, batch, count, i, idx, mask, pa[2], va;
+	uint32_t data;
+	size_t first, size = exit->vei.vei_size;
+	uint8_t intr;
+	int addrsize, in, longmode, ret, sreg;
+
+	/* The memory of an encrypted guest is out of reach. */
+	if (current_vm->vm_params.vmc_sev) {
+		log_warnx("%s: string i/o in an encrypted guest", __func__);
+		return (ENOTSUP);
+	}
+	if (size != 1 && size != 2 && size != 4) {
+		log_warnx("%s: invalid size %zu", __func__, size);
+		return (EINVAL);
+	}
+
+	longmode = (vrs->vrs_msrs[VCPU_REGS_EFER] & EFER_LMA) &&
+	    (vrs->vrs_sregs[VCPU_REGS_CS].vsi_ar & CS_L);
+	ret = inout_string_decode(exit, longmode, &addrsize, &sreg);
+	if (ret != 0) {
+		log_warnx("%s: can't decode string i/o at rip 0x%llx",
+		    __func__, vrs->vrs_gprs[VCPU_REGS_RIP]);
+		return (ret);
+	}
+
+	in = exit->vei.vei_dir == VEI_DIR_IN;
+	if (in) {
+		/* The destination of INS is always relative to ES. */
+		sreg = VCPU_REGS_ES;
+		idxreg = &vrs->vrs_gprs[VCPU_REGS_RDI];
+	} else
+		idxreg = &vrs->vrs_gprs[VCPU_REGS_RSI];
+
+	/* 64-bit code only uses the base of FS and GS. */
+	base = vrs->vrs_sregs[sreg].vsi_base;
+	if (longmode && sreg != VCPU_REGS_FS && sreg != VCPU_REGS_GS)
+		base = 0;
+
+	mask = addrsize == 8 ? UINT64_MAX : (1ULL << (addrsize * 8)) - 1;
+	idx = *idxreg & mask;
+	count = exit->vei.vei_rep ? vrs->vrs_gprs[VCPU_REGS_RCX] & mask : 1;
+	batch = MIN(count, PAGE_SIZE / size);
+
+	for (i = 0; i < batch; i++) {
+		va = base + idx;
+		if (!longmode)
+			va = (uint32_t)va;
+
+		/*
+		 * Check the whole operand before touching the port, as
+		 * reading some ports has side effects. An element which is
+		 * not aligned can cross into another page.
+		 */
+		first = MIN(size, PAGE_SIZE - (va & PAGE_MASK));
+		ret = translate_gva(exit, va, &pa[0],
+		    in ? PROT_WRITE : PROT_READ);
+		if (ret == 0 && first < size)
+			ret = translate_gva(exit, longmode ? va + first :
+			    (uint32_t)(va + first), &pa[1],
+			    in ? PROT_WRITE : PROT_READ);
+		if (ret != 0) {
+			log_warnx("%s: no memory for string i/o at 0x%llx",
+			    __func__, va);
+			return (ret);
+		}
+
+		intr = 0xFF;
+		if (in) {
+			exit->vei.vei_data = 0xFFFFFFFF;
+			if (fn != NULL)
+				intr = fn(vrp);
+			data = exit->vei.vei_data;
+			ret = write_mem(pa[0], &data, first);
+			if (ret == 0 && first < size)
+				ret = write_mem(pa[1], (char *)&data + first,
+				    size - first);
+		} else {
+			data = 0;
+			ret = read_mem(pa[0], &data, first);
+			if (ret == 0 && first < size)
+				ret = read_mem(pa[1], (char *)&data + first,
+				    size - first);
+			exit->vei.vei_data = data;
+			if (ret == 0 && fn != NULL)
+				intr = fn(vrp);
+		}
+		if (ret != 0)
+			return (ret);
+		if (intr != 0xFF)
+			vcpu_assert_irq(current_vm->vm_fd, vrp->vrp_vcpu_id,
+			    intr);
+
+		if (vrs->vrs_gprs[VCPU_REGS_RFLAGS] & EFLAGS_DF)
+			idx -= size;
+		else
+			idx += size;
+		idx &= mask;
+	}
+
+	if (batch != 0) {
+		/* Like any 32-bit result, a 32-bit index clears the rest. */
+		if (addrsize == 2)
+			idx |= *idxreg & ~mask;
+		*idxreg = idx;
+	}
+	if (exit->vei.vei_rep && count != 0) {
+		count -= batch;
+		vrs->vrs_gprs[VCPU_REGS_RCX] = count |
+		    (addrsize == 2 ? vrs->vrs_gprs[VCPU_REGS_RCX] & ~mask : 0);
+	}
+	if (!exit->vei.vei_rep || count == 0)
+		vrs->vrs_gprs[VCPU_REGS_RIP] += exit->vei.vei_insn_len;
+
+	memset(&vrwp, 0, sizeof(vrwp));
+	vrwp.vrwp_vcpu_id = vrp->vrp_vcpu_id;
+	vrwp.vrwp_mask = VM_RWREGS_GPRS;
+	vrwp.vrwp_regs = *vrs;
+	if (ioctl(current_vm->vm_fd, VMM_IOC_WRITEREGS, &vrwp) == -1) {
+		ret = errno;
+		log_warn("%s: can't write registers", __func__);
+		return (ret);
+	}
+
+	/* INS leaves RAX alone, vmm(4) must not load it with the data. */
+	exit->vei.vei_dir = VEI_DIR_OUT;
+
+	return (0);
 }
 
 static int
@@ -651,7 +891,9 @@ vcpu_exit(struct vm_run_params *vrp)
 	case SVM_VMEXIT_IOIO:
 		if (vcpu_exit_reset(vrp))
 			return (EAGAIN);
-		vcpu_exit_inout(vrp);
+		ret = vcpu_exit_inout(vrp);
+		if (ret)
+			return (ret);
 		break;
 	case VMX_EXIT_HLT:
 	case SVM_VMEXIT_HLT:
