@@ -378,8 +378,6 @@ struct vmd_vm {
 
 	int			 vm_kernel;
 	char			*vm_kernel_path; /* Used by vm.conf. */
-	int			 vm_nvram;
-	char			*vm_nvram_path;	/* Used by vm.conf. */
 
 	/* Device and disk image file descriptors */
 	int			 vm_cdrom;
@@ -413,7 +411,17 @@ struct vmd_vm {
 	struct event		 vm_timeout_ev;
 
 	TAILQ_ENTRY(vmd_vm)	 vm_entry;
+
+	/*
+	 * The vmd that runs may be older than the one on disk, which it
+	 * executes for each VM. New members go to the end, see vm_main().
+	 */
+	int			 vm_nvram;
+	char			*vm_nvram_path;	/* Used by vm.conf. */
 };
+/* What a vmd sends that does not say how much it sends. */
+#define VMD_VM_MINSIZE		offsetof(struct vmd_vm, vm_nvram)
+
 TAILQ_HEAD(vmlist, vmd_vm);
 
 struct name2id {
@@ -629,7 +637,7 @@ void	 vcpu_assert_vector(int, uint32_t, uint8_t);
 void	 vcpu_assert_init(uint32_t);
 void	 vcpu_start_sipi(uint32_t, uint8_t);
 int 	 vcpu_intr(int, uint32_t, uint8_t);
-void	 vm_main(int, int);
+void	 vm_main(int, int, size_t);
 void	 mutex_lock(pthread_mutex_t *);
 void	 mutex_unlock(pthread_mutex_t *);
 void	 vm_pipe_init(struct vm_dev_pipe *, void (*)(int, short, void *));

@@ -755,7 +755,8 @@ int
 vmm_start_vm(struct imsg *imsg, uint32_t *id, pid_t *pid)
 {
 	struct vmd_vm		*vm, vm_copy;
-	char			*nargv[10], num[32], vmm_fd[32], psp_fd[32];
+	char			*nargv[12], num[32], vmm_fd[32], psp_fd[32];
+	char			 size[32];
 	int			 ret = EINVAL;
 	int			 fds[2] = { -1, -1 };
 	pid_t			 vm_pid;
@@ -896,6 +897,7 @@ vmm_start_vm(struct imsg *imsg, uint32_t *id, pid_t *pid)
 		snprintf(vmm_fd, sizeof(vmm_fd), "%d", env->vmd_vmm_fd);
 		memset(psp_fd, 0, sizeof(psp_fd));
 		snprintf(psp_fd, sizeof(psp_fd), "%d", env->vmd_psp_fd);
+		snprintf(size, sizeof(size), "%zu", sizeof(vm_copy));
 
 		i = 0;
 		nargv[i++] = env->vmd_execpath;
@@ -905,6 +907,8 @@ vmm_start_vm(struct imsg *imsg, uint32_t *id, pid_t *pid)
 		nargv[i++] = vmm_fd;
 		nargv[i++] = "-j";
 		nargv[i++] = psp_fd;
+		nargv[i++] = "-s";
+		nargv[i++] = size;
 		if (env->vmd_debug)
 			nargv[i++] = "-d";
 		if (env->vmd_verbose == 1)
