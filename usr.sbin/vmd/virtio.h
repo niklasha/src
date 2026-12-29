@@ -68,6 +68,9 @@
 #define VIO1_PCI_QUEUE_USED						\
 	(offsetof(struct virtio_pci_common_cfg, queue_used))
 
+#define VIRTIO_PCI_MODERN_BASE		0x1040	/* first 1.x product id */
+#define VIRTIO_PCI_MODERN_LAST		0x107f	/* last 1.x product id */
+
 #define VIO1_CFG_BAR_OFFSET		0x000
 #define VIO1_NOTIFY_BAR_OFFSET		0x100
 #define VIO1_ISR_BAR_OFFSET		0x200

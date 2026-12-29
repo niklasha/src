@@ -1303,7 +1303,7 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 	if (pci_add_device(&id, PCI_VENDOR_QUMRANET,
 	    PCI_PRODUCT_QUMRANET_VIO1_RNG, PCI_CLASS_SYSTEM,
 	    PCI_SUBCLASS_SYSTEM_MISC, PCI_VENDOR_OPENBSD,
-	    PCI_PRODUCT_VIRTIO_ENTROPY, 1, 1, NULL)) {
+	    PCI_PRODUCT_QUMRANET_VIO1_RNG, 1, 1, NULL)) {
 		log_warnx("can't add PCI virtio rng device");
 		return (1);
 	}
@@ -1334,7 +1334,7 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 			if (pci_add_device(&id, PCI_VENDOR_QUMRANET,
 				PCI_PRODUCT_QUMRANET_VIO1_NET, PCI_CLASS_SYSTEM,
 				PCI_SUBCLASS_SYSTEM_MISC, PCI_VENDOR_OPENBSD,
-				PCI_PRODUCT_VIRTIO_NETWORK, 1, 1, NULL)) {
+				PCI_PRODUCT_QUMRANET_VIO1_NET, 1, 1, NULL)) {
 				log_warnx("can't add PCI virtio net device");
 				free(dev);
 				return (1);
@@ -1412,7 +1412,7 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 			    PCI_PRODUCT_QUMRANET_VIO1_BLOCK,
 			    PCI_CLASS_MASS_STORAGE,
 			    PCI_SUBCLASS_MASS_STORAGE_SCSI, PCI_VENDOR_OPENBSD,
-			    PCI_PRODUCT_VIRTIO_BLOCK, 1, 1, NULL)) {
+			    PCI_PRODUCT_QUMRANET_VIO1_BLOCK, 1, 1, NULL)) {
 				log_warnx("can't add PCI virtio block "
 				    "device");
 				free(dev);
@@ -1471,7 +1471,7 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 		if (pci_add_device(&id, PCI_VENDOR_QUMRANET,
 		    PCI_PRODUCT_QUMRANET_VIO1_SCSI, PCI_CLASS_MASS_STORAGE,
 		    PCI_SUBCLASS_MASS_STORAGE_SCSI, PCI_VENDOR_OPENBSD,
-		    PCI_PRODUCT_VIRTIO_SCSI, 1, 1, NULL)) {
+		    PCI_PRODUCT_QUMRANET_VIO1_SCSI, 1, 1, NULL)) {
 			log_warnx("can't add PCI vioscsi device");
 			free(dev);
 			return (1);
@@ -1512,7 +1512,7 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 			if (pci_add_device(&id, PCI_VENDOR_QUMRANET,
 			    PCI_PRODUCT_QUMRANET_VIO1_9P, PCI_CLASS_SYSTEM,
 			    PCI_SUBCLASS_SYSTEM_MISC, PCI_VENDOR_OPENBSD,
-			    PCI_PRODUCT_VIRTIO_9P, 1, 1, NULL)) {
+			    PCI_PRODUCT_QUMRANET_VIO1_9P, 1, 1, NULL)) {
 				log_warnx("can't add PCI virtio 9p device");
 				return (1);
 			}
@@ -1731,7 +1731,16 @@ virtio_dev_init(struct vmd_vm *vm, struct virtio_dev *dev, uint8_t pci_id,
 	if (num_queues > 0 && num_queues > VIRTIO_MAX_QUEUES)
 		fatalx("%s: num_queues too large", __func__);
 
+	/*
+	 * The subsystem id of a virtio 1.x device is the same as its product
+	 * id, 0x1040 plus the virtio device id. The specification wants it
+	 * to be at least 0x40, and EDK II ignores the device otherwise. The
+	 * vmm control device has the virtio device id itself there.
+	 */
 	device_id = pci_get_subsys_id(pci_id);
+	if (device_id >= VIRTIO_PCI_MODERN_BASE &&
+	    device_id <= VIRTIO_PCI_MODERN_LAST)
+		device_id -= VIRTIO_PCI_MODERN_BASE;
 	if (!device_id)
 		fatalx("%s: invalid pci device id %u", __func__, pci_id);
 
@@ -1842,6 +1851,7 @@ virtio_pci_add_cap(uint8_t pci_id, uint8_t cfg_type, uint8_t bar_id,
 		cap.virtio.length = sizeof(uint8_t);
 		break;
 	case VIRTIO_PCI_CAP_NOTIFY_CFG:
+		cap.virtio.cap_len = sizeof(struct virtio_pci_notify_cap);
 		cap.virtio.offset = VIO1_NOTIFY_BAR_OFFSET;
 		cap.virtio.length = sizeof(uint16_t);
 		cap.notify.notify_off_multiplier = 0;
