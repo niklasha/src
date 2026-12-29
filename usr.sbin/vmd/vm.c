@@ -31,6 +31,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <pthread_np.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,9 +112,10 @@ static int lapic_timer_stop;
  *
  * fd: file descriptor for communicating with vmm process.
  * fd_vmm: file descriptor for communicating with vmm(4) device
+ * size: how much of struct vmd_vm the vmm process sends
  */
 void
-vm_main(int fd, int fd_vmm)
+vm_main(int fd, int fd_vmm, size_t size)
 {
 	struct vmd_vm		 vm;
 	size_t			 sz = 0;
@@ -151,10 +153,18 @@ vm_main(int fd, int fd_vmm)
 	if (pledge("stdio vmm sendfd proc exec", NULL) == -1)
 		fatal("pledge");
 
-	/* Receive our vm configuration. */
+	/*
+	 * Receive our vm configuration. It lacks the last members if the
+	 * vmd that runs is older than this one.
+	 */
+	if (size < VMD_VM_MINSIZE || size > sizeof(vm)) {
+		log_warnx("vmd has been replaced, stop and start it");
+		_exit(EIO);
+	}
 	memset(&vm, 0, sizeof(vm));
-	sz = atomicio(read, fd, &vm, sizeof(vm));
-	if (sz != sizeof(vm)) {
+	vm.vm_nvram = -1;
+	sz = atomicio(read, fd, &vm, size);
+	if (sz != size) {
 		log_warnx("failed to receive start message");
 		_exit(EIO);
 	}

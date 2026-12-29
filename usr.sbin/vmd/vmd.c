@@ -25,6 +25,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1402,6 +1403,7 @@ main(int argc, char **argv)
 	enum privsep_procid	 proc_id = PROC_PARENT;
 	int			 vm_launch = 0;
 	int			 vmm_fd = -1, vm_fd = -1, psp_fd = -1;
+	size_t			 vm_size = VMD_VM_MINSIZE;
 	const char		*errp, *title = NULL;
 	int			 argc0 = argc;
 	char			 dev_type = '\0';
@@ -1420,7 +1422,7 @@ main(int argc, char **argv)
 	env->vmd_sock_fd6 = -1;
 	env->vmd_vmm_fd = -1;
 
-	while ((ch = getopt(argc, argv, "D:P:V:X:df:i:j:nt:vp:R:K:")) != -1) {
+	while ((ch = getopt(argc, argv, "D:P:V:X:df:i:j:ns:t:vp:R:K:")) != -1) {
 		switch (ch) {
 		case 'D':
 			if (cmdline_symset(optarg) < 0)
@@ -1483,6 +1485,11 @@ main(int argc, char **argv)
 			psp_fd = strtonum(optarg, -1, INT_MAX, &errp);
 			if (errp)
 				fatalx("invalid psp fd");
+			break;
+		case 's':
+			vm_size = strtonum(optarg, 0, INT_MAX, &errp);
+			if (errp)
+				fatalx("invalid vm size");
 			break;
 		case 'R':
 			/*
@@ -1558,7 +1565,7 @@ main(int argc, char **argv)
 	 * If we're launching a new vm or its device, we short out here.
 	 */
 	if (vm_launch == VMD_LAUNCH_VM) {
-		vm_main(vm_fd, vmm_fd);
+		vm_main(vm_fd, vmm_fd, vm_size);
 		/* NOTREACHED */
 	} else if (vm_launch == VMD_LAUNCH_DEV) {
 		if (dev_type == VMD_DEVTYPE_NET) {
