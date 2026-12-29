@@ -1260,6 +1260,63 @@ rpl_out:
 	return (ret);
 }
 
+/*
+ * Write the data of a read command to the descriptors that follow the
+ * response, one segment of the driver's buffer after the other.
+ */
+static int
+vioscsi_write_data(struct virtio_vq_info *vq_info, struct virtio_vq_acct *acct,
+    const uint8_t *buf, size_t len)
+{
+	size_t chunk_len, offset = 0;
+	uint32_t desc_len;
+
+	while (offset < len) {
+		if ((acct->resp_desc->flags & VRING_DESC_F_NEXT) == 0) {
+			log_warnx("%s: no descriptor for %zu of %zu bytes",
+			    __func__, len - offset, len);
+			return (-1);
+		}
+
+		/* Move index for the next segment */
+		acct->resp_desc = vioscsi_next_ring_desc(vq_info, acct->desc,
+		    acct->resp_desc, &(acct->resp_idx));
+
+		DPRINTF("%s: writing to 0x%llx size %d at local idx %d "
+		    "req_idx %d global_idx %d", __func__,
+		    acct->resp_desc->addr, acct->resp_desc->len,
+		    acct->resp_idx, acct->req_idx, acct->idx);
+
+		/*
+		 * The descriptor is guest memory and can change under us:
+		 * use one copy of its length.
+		 */
+		desc_len = acct->resp_desc->len;
+		if (desc_len == 0) {
+			log_warnx("%s: zero-length descriptor", __func__);
+			return (-1);
+		}
+
+		/* Check we don't read beyond the buffer. */
+		if (desc_len > len - offset) {
+			log_warnx("%s: descriptor length beyond read length",
+			    __func__);
+			chunk_len = len - offset;
+		} else
+			chunk_len = desc_len;
+
+		if (write_mem(acct->resp_desc->addr, buf + offset,
+		    chunk_len)) {
+			log_warnx("%s: unable to write to gpa @ 0x%llx",
+			    __func__, acct->resp_desc->addr);
+			return (-1);
+		}
+		offset += chunk_len;
+	}
+
+	return (0);
+}
+
 static int
 vioscsi_handle_read_6(struct virtio_dev *dev,
     struct virtio_vq_info *vq_info, struct virtio_scsi_req_hdr *req,
@@ -1313,7 +1370,9 @@ vioscsi_handle_read_6(struct virtio_dev *dev,
 		goto read_6_out;
 	}
 
-	info = vioscsi_start_read(dev, read_lba, read_6->length);
+	/* A length of 0 means 256 blocks here. */
+	info = vioscsi_start_read(dev, read_lba,
+	    read_6->length == 0 ? 256 : read_6->length);
 
 	if (info == NULL) {
 		log_warnx("%s: cannot alloc for read", __func__);
@@ -1366,25 +1425,14 @@ vioscsi_handle_read_6(struct virtio_dev *dev,
 		goto free_read_6;
 	}
 
-	/* Move index for read_buf */
-	acct->resp_desc = vioscsi_next_ring_desc(vq_info, acct->desc,
-	    acct->resp_desc, &(acct->resp_idx));
+	if (vioscsi_write_data(vq_info, acct, read_buf, info->len))
+		goto free_read_6;
 
-	DPRINTF("%s: writing read_buf to 0x%llx size %d at "
-	    "local idx %d req_idx %d global_idx %d",
-	    __func__, acct->resp_desc->addr, acct->resp_desc->len,
-	    acct->resp_idx, acct->req_idx, acct->idx);
-
-	if (write_mem(acct->resp_desc->addr, read_buf, info->len)) {
-		log_warnx("%s: unable to write read_buf to gpa @ 0x%llx",
-		    __func__, acct->resp_desc->addr);
-	} else {
-		ret = 1;
-		dev->isr = 1;
-		/* Move ring indexes */
-		vioscsi_next_ring_item(vq_info, acct->avail, acct->used,
-		    acct->req_desc, acct->req_idx);
-	}
+	ret = 1;
+	dev->isr = 1;
+	/* Move ring indexes */
+	vioscsi_next_ring_item(vq_info, acct->avail, acct->used, acct->req_desc,
+	    acct->req_idx);
 
 free_read_6:
 	vioscsi_free_info(info);
@@ -1400,12 +1448,10 @@ vioscsi_handle_read_10(struct virtio_dev *dev,
 	int ret = 0;
 	struct virtio_scsi_res_hdr resp;
 	const uint8_t *read_buf;
-	uint32_t read_lba, desc_len;
+	uint32_t read_lba;
 	uint16_t read_10_len;
-	off_t chunk_offset;
 	struct ioinfo *info;
 	struct scsi_rw_10 *read_10;
-	size_t chunk_len = 0;
 	struct vioscsi_dev *vioscsi = NULL;
 
 	if (dev->device_id != PCI_PRODUCT_VIRTIO_SCSI)
@@ -1416,7 +1462,6 @@ vioscsi_handle_read_10(struct virtio_dev *dev,
 	read_10 = (struct scsi_rw_10 *)(req->cdb);
 	read_lba = _4btol(read_10->addr);
 	read_10_len = _2btol(read_10->length);
-	chunk_offset = 0;
 
 	DPRINTF("%s: READ_10 Addr 0x%08x Len %d (%d)",
 	    __func__, read_lba, read_10_len, read_10_len * vioscsi->max_xfer);
@@ -1499,54 +1544,8 @@ vioscsi_handle_read_10(struct virtio_dev *dev,
 		goto free_read_10;
 	}
 
-	/*
-	 * Perform possible chunking of writes of read_buf
-	 * based on the segment length allocated by the host.
-	 * At least one write will be performed.
-	 * If chunk_offset == info->len, no more writes
-	 */
-	do {
-		/* Move index for read_buf */
-		acct->resp_desc = vioscsi_next_ring_desc(vq_info, acct->desc,
-		    acct->resp_desc, &(acct->resp_idx));
-
-		DPRINTF("%s: writing read_buf to 0x%llx size "
-		    "%d at local idx %d req_idx %d global_idx %d",
-		    __func__, acct->resp_desc->addr, acct->resp_desc->len,
-		    acct->resp_idx, acct->req_idx, acct->idx);
-
-		/*
-		 * The descriptor is guest memory and can change under us:
-		 * use one copy of its length.
-		 */
-		desc_len = acct->resp_desc->len;
-		if (desc_len == 0) {
-			log_warnx("%s: zero-length read_buf descriptor", __func__);
-			goto free_read_10;
-		}
-
-		/* Check we don't read beyond read_buf boundaries. */
-		if (desc_len > info->len - chunk_offset) {
-			log_warnx("%s: descriptor length beyond read_buf len",
-			    __func__);
-			chunk_len = info->len - chunk_offset;
-		} else
-			chunk_len = desc_len;
-
-		if (chunk_len == 0 && chunk_offset < info->len) {
-			log_warnx("%s: zero-length read_buf descriptor", __func__);
-			goto free_read_10;
-		}
-
-		if (write_mem(acct->resp_desc->addr, read_buf + chunk_offset,
-			chunk_len)) {
-			log_warnx("%s: unable to write read_buf"
-			    " to gpa @ 0x%llx", __func__,
-			    acct->resp_desc->addr);
-			goto free_read_10;
-		}
-		chunk_offset += chunk_len;
-	} while (chunk_offset < info->len);
+	if (vioscsi_write_data(vq_info, acct, read_buf, info->len))
+		goto free_read_10;
 
 	ret = 1;
 	dev->isr = 1;
