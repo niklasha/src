@@ -1,4 +1,4 @@
-/*	$OpenBSD: dns.c,v 1.93.2.1 2026/12/22 14:17:52 bluhm Exp $	*/
+/*	$OpenBSD: dns.c,v 1.93.2.2 2026/12/29 12:43:06 bluhm Exp $	*/
 
 /*
  * Copyright (c) 2008 Gilles Chehade <gilles@poolp.org>
@@ -230,7 +230,7 @@ dns_dispatch_mx(struct asr_result *ar, void *arg)
 	struct dns_header	 h;
 	struct dns_query	 q;
 	struct dns_rr		 rr;
-	char			 buf[512];
+	char			 buf[MAXDNAME];
 	size_t			 found, len;
 	int			 nullmx = 0;
 
@@ -251,8 +251,9 @@ dns_dispatch_mx(struct asr_result *ar, void *arg)
 	}
 
 	unpack_init(&pack, ar->ar_data, ar->ar_datalen);
-	unpack_header(&pack, &h);
-	unpack_query(&pack, &q);
+	if (unpack_header(&pack, &h) == -1 ||
+	    unpack_query(&pack, &q) == -1)
+		h.ancount = 0;
 
 	found = 0;
 	for (; h.ancount; h.ancount--) {
@@ -298,7 +299,7 @@ dns_dispatch_mx_preference(struct asr_result *ar, void *arg)
 	struct dns_header	 h;
 	struct dns_query	 q;
 	struct dns_rr		 rr;
-	char			 buf[512];
+	char			 buf[MAXDNAME];
 	size_t			 len;
 	int			 error;
 
@@ -314,8 +315,9 @@ dns_dispatch_mx_preference(struct asr_result *ar, void *arg)
 	else {
 		error = DNS_ENOTFOUND;
 		unpack_init(&pack, ar->ar_data, ar->ar_datalen);
-		unpack_header(&pack, &h);
-		unpack_query(&pack, &q);
+		if (unpack_header(&pack, &h) == -1 ||
+		    unpack_query(&pack, &q) == -1)
+			h.ancount = 0;
 		for (; h.ancount; h.ancount--) {
 			if (unpack_rr(&pack, &rr) == -1)
 				break;
