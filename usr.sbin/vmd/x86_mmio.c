@@ -19,7 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <sys/types.h>
+#include <sys/param.h>	/* PAGE_SIZE */
 #include <machine/psl.h>
 #include <machine/specialreg.h>
 
@@ -81,6 +81,7 @@ static enum decode_result decode_sib(struct x86_decode_state *,
 static enum decode_result decode_imm(struct x86_decode_state *,
     struct x86_insn *);
 static int get_operand_size(struct x86_insn *);
+static uint64_t get_reg_operand(struct x86_insn *, struct vm_exit *, int);
 static int get_address_size(struct x86_insn *);
 
 static int next_byte(struct x86_decode_state *, uint8_t *);
@@ -96,6 +97,7 @@ static void emulate_add_flags(struct vm_exit *, uint64_t, uint64_t, uint64_t,
 static int emulate_and(struct x86_insn *, struct vm_exit *, uint32_t);
 static int emulate_cmp(struct x86_insn *, struct vm_exit *, uint32_t);
 static void emulate_logic_flags(struct vm_exit *, uint64_t, int);
+static int emulate_cmps(struct x86_insn *, struct vm_exit *, uint32_t);
 static int emulate_mov(struct x86_insn *, struct vm_exit *, uint32_t);
 static int emulate_movs(struct x86_insn *, struct vm_exit *, uint32_t);
 static int emulate_movzx(struct x86_insn *, struct vm_exit *, uint32_t);
@@ -117,10 +119,13 @@ const enum x86_opcode_type x86_1byte_opcode_tbl[256] = {
 	/* SUB r/m from register */
 	[0x2B] = OP_SUB,
 	/* CMP r/m against register */
+	[0x38] = OP_CMP,
+	[0x39] = OP_CMP,
+	[0x3A] = OP_CMP,
+	[0x3B] = OP_CMP,
 	[0x80] = OP_CMP,
 	[0x81] = OP_CMP,
 	[0x83] = OP_CMP,
-	[0x3B] = OP_CMP,
 
 	/* MOV */
 	[0x88] = OP_MOV,
@@ -141,12 +146,19 @@ const enum x86_opcode_type x86_1byte_opcode_tbl[256] = {
 	/* PUSH r/m (group 5, /6) */
 	[0xFF] = OP_PUSH,
 
-	/* TEST immediate against r/m */
+	/* TEST register or immediate against r/m */
+	[0x84] = OP_TEST,
+	[0x85] = OP_TEST,
+	[0xF6] = OP_TEST,
 	[0xF7] = OP_TEST,
 
 	/* MOVS */
 	[0xA4] = OP_MOVS,
 	[0xA5] = OP_MOVS,
+
+	/* CMPS */
+	[0xA6] = OP_CMPS,
+	[0xA7] = OP_CMPS,
 
 	[ESCAPE] = OP_TWO_BYTE,
 };
@@ -160,10 +172,13 @@ const enum x86_operand_enc x86_1byte_operand_enc_tbl[256] = {
 	/* SUB r/m from register */
 	[0x2B] = OP_ENC_RM,
 	/* CMP r/m against register */
+	[0x38] = OP_ENC_MR,
+	[0x39] = OP_ENC_MR,
+	[0x3A] = OP_ENC_RM,
+	[0x3B] = OP_ENC_RM,
 	[0x80] = OP_ENC_MI,
 	[0x81] = OP_ENC_MI,
 	[0x83] = OP_ENC_MI,
-	[0x3B] = OP_ENC_RM,
 
 	/* MOV */
 	[0x88] = OP_ENC_MR,
@@ -184,12 +199,19 @@ const enum x86_operand_enc x86_1byte_operand_enc_tbl[256] = {
 	/* PUSH r/m (group 5, /6) */
 	[0xFF] = OP_ENC_M,
 
-	/* TEST immediate against r/m */
+	/* TEST register or immediate against r/m */
+	[0x84] = OP_ENC_MR,
+	[0x85] = OP_ENC_MR,
+	[0xF6] = OP_ENC_MI,
 	[0xF7] = OP_ENC_MI,
 
 	/* MOVS */
 	[0xA4] = OP_ENC_ZO,
 	[0xA5] = OP_ENC_ZO,
+
+	/* CMPS */
+	[0xA6] = OP_ENC_ZO,
+	[0xA7] = OP_ENC_ZO,
 };
 
 const enum x86_opcode_type x86_2byte_opcode_tbl[256] = {
@@ -374,6 +396,7 @@ str_opcode(struct x86_opcode *opcode)
 	case OP_ADD: return "ADD";
 	case OP_AND: return "AND";
 	case OP_CMP: return "CMP";
+	case OP_CMPS: return "CMPS";
 	case OP_IN: return "IN";
 	case OP_INS: return "INS";
 	case OP_MOV: return "MOV";
@@ -994,14 +1017,15 @@ decode_imm(struct x86_decode_state *state, struct x86_insn *insn)
 			return (DECODE_ERROR);
 		}
 	} else if (insn->insn_opcode.op_type == OP_TEST) {
-		if (insn->insn_opcode.op_bytes[0] != 0xf7 ||
-		    !insn->insn_modrm_valid ||
+		if (!insn->insn_modrm_valid ||
 		    MODRM_REGOP(insn->insn_modrm) != 0) {
-			log_warnx("%s: unsupported F7 group operation /%u",
+			log_warnx("%s: unsupported TEST group operation /%u",
 			    __func__, MODRM_REGOP(insn->insn_modrm));
 			return (DECODE_ERROR);
 		}
-		num_bytes = get_operand_size(insn) == 2 ? 2 : 4;
+		num_bytes = get_operand_size(insn);
+		if (num_bytes == 8)
+			num_bytes = 4;
 	} else {
 		/* Fallback to interpreting based on cpu mode and REX. */
 		if (insn->insn_cpu_mode == VMM_CPU_MODE_REAL)
@@ -1245,9 +1269,15 @@ get_operand_size(struct x86_insn *insn)
 	if (insn->insn_opcode.op_type == OP_MOV && opcode == 0x8c &&
 	    MODRM_MOD(insn->insn_modrm) != 3)
 		return (2);
-	if (insn->insn_opcode.op_type == OP_CMP && opcode == 0x80)
+	if (insn->insn_opcode.op_type == OP_CMP &&
+	    (opcode == 0x38 || opcode == 0x3a || opcode == 0x80))
 		return (1);
 	if (insn->insn_opcode.op_type == OP_MOVS && opcode == 0xa4)
+		return (1);
+	if (insn->insn_opcode.op_type == OP_CMPS && opcode == 0xa6)
+		return (1);
+	if (insn->insn_opcode.op_type == OP_TEST &&
+	    (opcode == 0x84 || opcode == 0xf6))
 		return (1);
 
 	if (insn->insn_cpu_mode == VMM_CPU_MODE_LONG) {
@@ -1412,6 +1442,23 @@ emulate_and(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 	return (0);
 }
 
+/*
+ * Get the value of the register operand. Without a REX prefix, the byte
+ * registers 4 to 7 are AH, CH, DH and BH.
+ */
+static uint64_t
+get_reg_operand(struct x86_insn *insn, struct vm_exit *exit, int opsz)
+{
+	uint64_t *gprs = exit->vrs.vrs_gprs;
+
+	if (opsz == 1 && insn->insn_prefix.pfx_rex == REX_NONE &&
+	    MODRM_REGOP(insn->insn_modrm) >= 4)
+		return ((gprs[MODRM_REGOP(insn->insn_modrm) - 4] >> 8) & 0xff);
+	if (opsz == 8)
+		return (gprs[insn->insn_reg]);
+	return (gprs[insn->insn_reg] & ((1ULL << (opsz * 8)) - 1));
+}
+
 static int
 emulate_test(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 {
@@ -1419,9 +1466,11 @@ emulate_test(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 	mmio_dev_fn_t mmio_fn;
 	int opsz, ret;
 
-	if (insn->insn_opcode.op_encoding != OP_ENC_MI ||
-	    !insn->insn_modrm_valid || MODRM_REGOP(insn->insn_modrm) != 0) {
-		log_warnx("%s: unsupported encoding or F7 group operation",
+	if (!insn->insn_modrm_valid ||
+	    (insn->insn_opcode.op_encoding != OP_ENC_MR &&
+	    (insn->insn_opcode.op_encoding != OP_ENC_MI ||
+	    MODRM_REGOP(insn->insn_modrm) != 0))) {
+		log_warnx("%s: unsupported encoding or TEST group operation",
 		    __func__);
 		return (EINVAL);
 	}
@@ -1442,6 +1491,10 @@ emulate_test(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 	}
 
 	switch (opsz) {
+	case 1:
+		mask = 0xff;
+		immediate = insn->insn_immediate & mask;
+		break;
 	case 2:
 		mask = 0xffff;
 		immediate = insn->insn_immediate & mask;
@@ -1458,6 +1511,8 @@ emulate_test(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 	default:
 		fatalx("invalid TEST operand size %d", opsz);
 	}
+	if (insn->insn_opcode.op_encoding == OP_ENC_MR)
+		immediate = get_reg_operand(insn, exit, opsz);
 	result = (data & immediate) & mask;
 
 	/* TEST has AND's flags semantics without writing either operand */
@@ -1475,6 +1530,7 @@ emulate_cmp(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 	int opsz, ret;
 
 	if (insn->insn_opcode.op_encoding != OP_ENC_RM &&
+	    insn->insn_opcode.op_encoding != OP_ENC_MR &&
 	    insn->insn_opcode.op_encoding != OP_ENC_MI) {
 		log_warnx("%s: unsupported encoding %s", __func__,
 		    str_operand_enc(&insn->insn_opcode));
@@ -1526,8 +1582,11 @@ emulate_cmp(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 			rhs = (int32_t)insn->insn_immediate & mask;
 		else
 			rhs = insn->insn_immediate & mask;
+	} else if (insn->insn_opcode.op_encoding == OP_ENC_MR) {
+		lhs = data & mask;
+		rhs = get_reg_operand(insn, exit, opsz);
 	} else {
-		lhs = exit->vrs.vrs_gprs[insn->insn_reg] & mask;
+		lhs = get_reg_operand(insn, exit, opsz);
 		rhs = data & mask;
 	}
 	result = (lhs - rhs) & mask;
@@ -1861,18 +1920,28 @@ emulate_mov(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 #define MMIO_STRING_BATCH	4096
 #define EMULATE_RESTART		(-2)
 
-static int
-emulate_movs(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
+/* The state of a string instruction. */
+struct x86_string {
+	uint64_t	st_srcbase;
+	uint64_t	st_dstbase;
+	uint64_t	st_srcidx;
+	uint64_t	st_dstidx;
+	uint64_t	st_mask;	/* of the address size */
+	uint64_t	st_count;	/* elements left */
+	uint64_t	st_batch;	/* elements to do in this exit */
+	int		st_delta;
+	int		st_opsz;
+	int		st_rep;
+};
+
+/* Collect the operands of a string instruction. */
+static void
+string_begin(struct x86_insn *insn, struct vm_exit *exit,
+    struct x86_string *st)
 {
 	struct vcpu_reg_state *vrs = &exit->vrs;
-	struct vcpu_segment_info *srcseg, *dstseg;
-	mmio_dev_fn_t srcfn, dstfn;
-	uint64_t count, data, dstgpa, dstidx, mask, srcgpa, srcidx;
-	size_t batch, i;
-	int addrsize, delta, opsz, ret, sreg = VCPU_REGS_DS;
+	int addrsize, sreg = VCPU_REGS_DS;
 
-	if (insn->insn_opcode.op_encoding != OP_ENC_ZO)
-		return (EINVAL);
 	if (insn->insn_prefix.pfx_group2 == LEG_2_CS)
 		sreg = VCPU_REGS_CS;
 	else if (insn->insn_prefix.pfx_group2 == LEG_2_SS)
@@ -1883,8 +1952,8 @@ emulate_movs(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 		sreg = VCPU_REGS_FS;
 	else if (insn->insn_prefix.pfx_group2 == LEG_2_GS)
 		sreg = VCPU_REGS_GS;
-	srcseg = &vrs->vrs_sregs[sreg];
-	dstseg = &vrs->vrs_sregs[VCPU_REGS_ES];
+	st->st_srcbase = vrs->vrs_sregs[sreg].vsi_base;
+	st->st_dstbase = vrs->vrs_sregs[VCPU_REGS_ES].vsi_base;
 
 	if (insn->insn_cpu_mode == VMM_CPU_MODE_LONG)
 		addrsize = insn->insn_prefix.pfx_group4 == LEG_4_ADDRSZ ? 4 : 8;
@@ -1892,26 +1961,138 @@ emulate_movs(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 		addrsize = insn->insn_prefix.pfx_group4 == LEG_4_ADDRSZ ? 2 : 4;
 	else
 		addrsize = insn->insn_prefix.pfx_group4 == LEG_4_ADDRSZ ? 4 : 2;
-	mask = addrsize == 8 ? UINT64_MAX : (1ULL << (addrsize * 8)) - 1;
-	opsz = get_operand_size(insn);
-	delta = vrs->vrs_gprs[VCPU_REGS_RFLAGS] & EFLAGS_DF ? -opsz : opsz;
-	srcidx = vrs->vrs_gprs[VCPU_REGS_RSI] & mask;
-	dstidx = vrs->vrs_gprs[VCPU_REGS_RDI] & mask;
-	count = (insn->insn_prefix.pfx_group1 == LEG_1_REP ||
-	    insn->insn_prefix.pfx_group1 == LEG_1_REPNE) ?
-	    vrs->vrs_gprs[VCPU_REGS_RCX] & mask : 1;
-	if (count == 0)
-		return (0);
-	batch = MMIO_STRING_BATCH / opsz;
-	if (batch > count)
-		batch = count;
+	st->st_mask = addrsize == 8 ? UINT64_MAX :
+	    (1ULL << (addrsize * 8)) - 1;
+	st->st_opsz = get_operand_size(insn);
+	st->st_delta = vrs->vrs_gprs[VCPU_REGS_RFLAGS] & EFLAGS_DF ?
+	    -st->st_opsz : st->st_opsz;
+	st->st_srcidx = vrs->vrs_gprs[VCPU_REGS_RSI] & st->st_mask;
+	st->st_dstidx = vrs->vrs_gprs[VCPU_REGS_RDI] & st->st_mask;
+	st->st_rep = insn->insn_prefix.pfx_group1 == LEG_1_REP ||
+	    insn->insn_prefix.pfx_group1 == LEG_1_REPNE;
+	st->st_count = st->st_rep ?
+	    vrs->vrs_gprs[VCPU_REGS_RCX] & st->st_mask : 1;
+	st->st_batch = MMIO_STRING_BATCH / st->st_opsz;
+	if (st->st_batch > st->st_count)
+		st->st_batch = st->st_count;
+}
 
-	for (i = 0; i < batch; i++) {
-		ret = translate_gva(exit, srcseg->vsi_base + srcidx,
+/* Go to the next element of a string instruction. */
+static void
+string_next(struct x86_string *st)
+{
+	st->st_srcidx = (st->st_srcidx + st->st_delta) & st->st_mask;
+	st->st_dstidx = (st->st_dstidx + st->st_delta) & st->st_mask;
+	st->st_count--;
+}
+
+/*
+ * Write the registers of a string instruction back. As for any other result,
+ * 16 bits leave the rest of the register alone and 32 bits clear it.
+ */
+static void
+string_end(struct vm_exit *exit, struct x86_string *st)
+{
+	uint64_t *gprs = exit->vrs.vrs_gprs;
+	uint64_t keep = st->st_mask == 0xffff ? ~st->st_mask : 0;
+
+	gprs[VCPU_REGS_RSI] = (gprs[VCPU_REGS_RSI] & keep) | st->st_srcidx;
+	gprs[VCPU_REGS_RDI] = (gprs[VCPU_REGS_RDI] & keep) | st->st_dstidx;
+	if (st->st_rep)
+		gprs[VCPU_REGS_RCX] = (gprs[VCPU_REGS_RCX] & keep) |
+		    st->st_count;
+}
+
+/* Read an operand of a string instruction from a device or from memory. */
+static int
+string_read(struct vm_exit *exit, uint32_t vcpu_id, uint64_t va, int opsz,
+    uint64_t *data)
+{
+	mmio_dev_fn_t fn;
+	uint64_t gpa;
+	size_t first;
+	int ret;
+
+	*data = 0;
+	ret = translate_gva(exit, va, &gpa, PROT_READ);
+	if (ret != 0)
+		return (ret);
+	if ((fn = mmio_find_dev(gpa)) != NULL)
+		return (fn(vcpu_id, MMIO_DIR_READ, gpa, opsz, data));
+
+	/* The part in the next page can be anywhere in guest memory. */
+	first = PAGE_SIZE - (va & PAGE_MASK);
+	if (first >= (size_t)opsz)
+		return (read_mem(gpa, data, opsz));
+	ret = read_mem(gpa, data, first);
+	if (ret == 0)
+		ret = translate_gva(exit, va + first, &gpa, PROT_READ);
+	if (ret == 0)
+		ret = read_mem(gpa, (char *)data + first, opsz - first);
+	return (ret);
+}
+
+static int
+emulate_cmps(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
+{
+	struct x86_string st;
+	uint64_t i, lhs = 0, mask, rhs = 0;
+	int ret;
+
+	if (insn->insn_opcode.op_encoding != OP_ENC_ZO)
+		return (EINVAL);
+
+	string_begin(insn, exit, &st);
+	if (st.st_count == 0)
+		return (0);
+
+	for (i = 0; i < st.st_batch; i++) {
+		ret = string_read(exit, vcpu_id, st.st_srcbase + st.st_srcidx,
+		    st.st_opsz, &lhs);
+		if (ret == 0)
+			ret = string_read(exit, vcpu_id, st.st_dstbase +
+			    st.st_dstidx, st.st_opsz, &rhs);
+		if (ret != 0)
+			return (ret);
+		string_next(&st);
+		/* REPE ends at the first difference, REPNE at a match. */
+		if ((lhs == rhs) !=
+		    (insn->insn_prefix.pfx_group1 != LEG_1_REPNE))
+			break;
+	}
+	string_end(exit, &st);
+
+	/* The flags are those of the last comparison. */
+	mask = st.st_opsz == 8 ? UINT64_MAX : (1ULL << (st.st_opsz * 8)) - 1;
+	emulate_sub_flags(exit, lhs, rhs, (lhs - rhs) & mask, st.st_opsz);
+
+	if (st.st_rep && i == st.st_batch && st.st_count != 0)
+		return (EMULATE_RESTART);
+	return (0);
+}
+
+static int
+emulate_movs(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
+{
+	struct x86_string st;
+	mmio_dev_fn_t srcfn, dstfn;
+	uint64_t data, dstgpa, i, srcgpa;
+	int opsz, ret;
+
+	if (insn->insn_opcode.op_encoding != OP_ENC_ZO)
+		return (EINVAL);
+
+	string_begin(insn, exit, &st);
+	if (st.st_count == 0)
+		return (0);
+	opsz = st.st_opsz;
+
+	for (i = 0; i < st.st_batch; i++) {
+		ret = translate_gva(exit, st.st_srcbase + st.st_srcidx,
 		    &srcgpa, PROT_READ);
 		if (ret != 0)
 			return (ret);
-		ret = translate_gva(exit, dstseg->vsi_base + dstidx,
+		ret = translate_gva(exit, st.st_dstbase + st.st_dstidx,
 		    &dstgpa, PROT_WRITE);
 		if (ret != 0)
 			return (ret);
@@ -1935,23 +2116,12 @@ emulate_movs(struct x86_insn *insn, struct vm_exit *exit, uint32_t vcpu_id)
 			ret = write_mem(dstgpa, &data, opsz);
 		if (ret != 0)
 			return (ret);
-		srcidx = (srcidx + delta) & mask;
-		dstidx = (dstidx + delta) & mask;
-		if (insn->insn_prefix.pfx_group1 == LEG_1_REP ||
-		    insn->insn_prefix.pfx_group1 == LEG_1_REPNE)
-			count--;
+		string_next(&st);
 	}
-	vrs->vrs_gprs[VCPU_REGS_RSI] =
-	    (vrs->vrs_gprs[VCPU_REGS_RSI] & ~mask) | srcidx;
-	vrs->vrs_gprs[VCPU_REGS_RDI] =
-	    (vrs->vrs_gprs[VCPU_REGS_RDI] & ~mask) | dstidx;
-	if (insn->insn_prefix.pfx_group1 == LEG_1_REP ||
-	    insn->insn_prefix.pfx_group1 == LEG_1_REPNE) {
-		vrs->vrs_gprs[VCPU_REGS_RCX] =
-		    (vrs->vrs_gprs[VCPU_REGS_RCX] & ~mask) | count;
-		if (count != 0)
-			return (EMULATE_RESTART);
-	}
+	string_end(exit, &st);
+
+	if (st.st_rep && st.st_count != 0)
+		return (EMULATE_RESTART);
 	return (0);
 }
 
@@ -2034,6 +2204,9 @@ insn_emulate(struct vm_exit *exit, struct x86_insn *insn, uint32_t vcpu_id)
 		break;
 	case OP_CMP:
 		res = emulate_cmp(insn, exit, vcpu_id);
+		break;
+	case OP_CMPS:
+		res = emulate_cmps(insn, exit, vcpu_id);
 		break;
 	case OP_MOV:
 		res = emulate_mov(insn, exit, vcpu_id);
