@@ -3,9 +3,10 @@
 VMD ?= /usr/sbin/vmd
 
 VMD_PASS=boot-keyword memory-round memory-just-enough cdrom-keyword \
-	 format-keyword
+	 format-keyword nvram-keyword
 VMD_FAIL=kernel-keyword too-few-ram too-many-ifs too-many-disks \
-	 switch-no-interface switch-no-add bad-format missing-format
+	 switch-no-interface switch-no-add bad-format missing-format \
+	 nvram-missing nvram-twice
 
 .for n in ${VMD_PASS}
 REGRESS_TARGETS +=	run-pass-$n
@@ -23,7 +24,8 @@ run-fail-$n:
 .endfor
 
 run-fail-too-many-disks: disk0.img disk1.img disk2.img disk3.img disk4.img
-run-fail-bad-format run-fail-missing-format run-pass-format-keyword: foo.img
+run-fail-bad-format run-fail-missing-format run-pass-format-keyword \
+run-pass-nvram-keyword run-fail-nvram-twice: foo.img
 
 foo.img disk0.img disk1.img disk2.img disk3.img disk4.img:
 	touch $@

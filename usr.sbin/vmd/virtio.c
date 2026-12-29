@@ -1980,6 +1980,7 @@ virtio_dev_launch(struct vmd_vm *vm, struct virtio_dev *dev)
 			vm->vm_params.vmc_name);
 		memcpy(&vm_copy, vm, sizeof(vm_copy));
 		vm_copy.vm_kernel_path = NULL;
+		vm_copy.vm_nvram_path = NULL;
 		bzero(&vm_copy.vm_entry, sizeof(vm_copy.vm_entry));
 		bzero(&vm_copy.vm_iev, sizeof(vm_copy.vm_iev));
 		for (i = 0; i < nitems(vm_copy.vm_ifs); i++) {
@@ -2047,6 +2048,8 @@ virtio_dev_launch(struct vmd_vm *vm, struct virtio_dev *dev)
 			close_fd(vm->vm_cdrom);
 			vm->vm_cdrom = -1;
 		}
+		close_fd(vm->vm_nvram);
+		vm->vm_nvram = -1;
 
 		/* Keep data file descriptors open after exec. */
 		SLIST_FOREACH(dev_entry, &virtio_devs, dev_next) {

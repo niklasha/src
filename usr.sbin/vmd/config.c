@@ -18,6 +18,7 @@
 
 #include <sys/types.h>
 #include <sys/queue.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 
 #include <net/if.h>
@@ -39,6 +40,8 @@
 const char *vmd_descsw[] = { "bridge", "veb", NULL };
 
 static int	 config_init_localprefix(struct vmd_config *);
+static int	 config_opennvram(struct vmd_vm *, int *);
+static int	 config_checknvram(int, off_t);
 
 static int
 config_init_localprefix(struct vmd_config *cfg)
@@ -194,6 +197,7 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 	enum vm_disk_fmt	 type;
 	unsigned int		 i, j;
 	int			 fd = -1, cdromfd = -1, kernfd = -1;
+	int			 nvramfd = -1;
 	int			*tapfds = NULL;
 	int			 aflags, oflags, ret = -1;
 	ssize_t			 n = 0;
@@ -301,6 +305,13 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 		vm->vm_kernel = kernfd;
 		vmc->vmc_kernel = kernfd;
 		kernfd = -1;
+	}
+
+	/* Open the file with the UEFI variables for child */
+	if (vm->vm_nvram_path != NULL) {
+		ret = config_opennvram(vm, &nvramfd);
+		if (ret != 0)
+			goto fail;
 	}
 
 	/* Open CDROM image for child */
@@ -503,6 +514,10 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 		proc_compose_imsg(ps, PROC_VMM, IMSG_VMDOP_START_VM_CDROM,
 		    vm->vm_vmid, cdromfd, &vms, sizeof(vms));
 
+	if (nvramfd != -1)
+		proc_compose_imsg(ps, PROC_VMM, IMSG_VMDOP_START_VM_NVRAM,
+		    vm->vm_vmid, nvramfd, &vms, sizeof(vms));
+
 	for (i = 0; i < vmc->vmc_ndisks; i++) {
 		vms.vms_index = i;
 		for (j = 0; j < VM_MAX_BASE_PER_DISK; j++) {
@@ -551,6 +566,8 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 		close(kernfd);
 	if (cdromfd != -1)
 		close(cdromfd);
+	if (nvramfd != -1)
+		close(nvramfd);
 	for (i = 0; i < vmc->vmc_ndisks; i++)
 		for (j = 0; j < VM_MAX_BASE_PER_DISK; j++)
 			if (diskfds[i][j] != -1)
@@ -569,6 +586,61 @@ config_setvm(struct privsep *ps, struct vmd_vm *vm, uint32_t peerid, uid_t uid)
 	}
 
 	return (ret);
+}
+
+/*
+ * Open the file with the UEFI variables of a VM. It has to be a copy of the
+ * variable part of the firmware, and the boot image the matching code part.
+ */
+static int
+config_opennvram(struct vmd_vm *vm, int *nvramfd)
+{
+	struct vmop_create_params *vmc = &vm->vm_params;
+	struct stat		 sb;
+	int			 fd;
+
+	if ((fd = open(vm->vm_nvram_path, O_RDWR | O_EXLOCK | O_NONBLOCK |
+	    O_CLOEXEC)) == -1) {
+		log_warn("vm \"%s\" can't open nvram %s", vmc->vmc_name,
+		    vm->vm_nvram_path);
+		return (VMD_NVRAM_MISSING);
+	}
+
+	/*
+	 * To rewrite the variables, the firmware first copies them to the
+	 * spare half of the flash. If the VM was stopped in the middle of it,
+	 * only that half is intact, and the firmware repairs the other one.
+	 */
+	if (fstat(fd, &sb) == -1 || !S_ISREG(sb.st_mode) ||
+	    sb.st_size != VM_NVRAM_SIZE ||
+	    (!config_checknvram(fd, 0) &&
+	    !config_checknvram(fd, VM_NVRAM_SPARE_OFFSET))) {
+		log_warnx("vm \"%s\" nvram %s is not a copy of the UEFI "
+		    "variable file", vmc->vmc_name, vm->vm_nvram_path);
+		close(fd);
+		return (VMD_NVRAM_INVALID);
+	}
+
+	if (fstat(vm->vm_kernel, &sb) == -1 ||
+	    sb.st_size != VM_NVRAM_CODE_SIZE) {
+		log_warnx("vm \"%s\" has nvram, but its boot image is not the "
+		    "UEFI code image", vmc->vmc_name);
+		close(fd);
+		return (VMD_NVRAM_INVALID);
+	}
+
+	*nvramfd = fd;
+	return (0);
+}
+
+/* Check if there is a firmware volume at an offset of the nvram file. */
+static int
+config_checknvram(int fd, off_t off)
+{
+	char	 sig[4];
+
+	return (pread(fd, sig, sizeof(sig), off + VM_NVRAM_SIG_OFFSET) ==
+	    sizeof(sig) && memcmp(sig, VM_NVRAM_SIG, sizeof(sig)) == 0);
 }
 
 int
@@ -692,4 +764,27 @@ config_getcdrom(struct privsep *ps, struct imsg *imsg)
  fail:
 	errno = EINVAL;
 	return (-1);
+}
+
+int
+config_getnvram(struct privsep *ps, struct imsg *imsg)
+{
+	struct vmd_vm	*vm;
+	int		 fd;
+
+	fd = imsg_get_fd(imsg);
+	if ((vm = vm_getbyvmid(imsg_get_id(imsg))) == NULL) {
+		close_fd(fd);
+		errno = ENOENT;
+		return (-1);
+	}
+	if (fd == -1 || vm->vm_nvram != -1) {
+		log_warnx("invalid nvram id");
+		close_fd(fd);
+		errno = EINVAL;
+		return (-1);
+	}
+
+	vm->vm_nvram = fd;
+	return (0);
 }
