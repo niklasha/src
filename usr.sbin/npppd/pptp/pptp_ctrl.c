@@ -430,6 +430,14 @@ pptp_ctrl_io_event(int fd, short evmask, void *ctx)
 				break;	/* read again */
 
 			hdrlen = pkt[0] << 8 | pkt[1];
+			if (hdrlen < sizeof(struct pptp_ctrl_header)) {
+				pptp_ctrl_log(_this, LOG_ERR,
+				    "Received a short control packet: %d",
+				    hdrlen);
+				pptp_ctrl_fini(_this);
+				bytebuffer_compact(_this->recv_buf);
+				goto fail;
+			}
 			if (lpkt < hdrlen)
 				break;	/* read again */
 
