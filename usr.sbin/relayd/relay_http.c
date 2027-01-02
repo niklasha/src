@@ -1820,8 +1820,9 @@ relay_apply_actions(struct ctl_relay_event *cre, struct kvlist *actions,
 				value = match->kv_value;
 				break;
 			}
-			SipHash24_Update(&con->se_siphashctx,
-			    value, strlen(value));
+			if (value != NULL)
+				SipHash24_Update(&con->se_siphashctx, value,
+				    strlen(value));
 			break;
 		case KEY_OPTION_LOG:
 			/* perform this later */
