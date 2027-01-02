@@ -217,7 +217,7 @@ elf_load_psection(struct exec_vmcmd_set *vcset, struct vnode *vp,
 	 */
 	if (ph->p_flags & PF_W) {
 		psize = trunc_page(lsize);
-		if (psize > 0)
+		if (psize > 0 || (flags & VMCMD_BASE))
 			NEW_VMCMD2(vcset, vmcmd_map_pagedvn, psize, base, vp,
 			    offset, *prot, flags);
 		if (psize != lsize) {
@@ -355,7 +355,7 @@ elf_load_file(struct proc *p, char *path, struct exec_package *epp)
 	int nload, idx = 0;
 	Elf_Addr pos;
 	Elf_Off file_align = PAGE_SIZE;
-	int loop;
+	int loop, retry;
 	size_t randomizequota = ELF_RANDOMIZE_LIMIT;
 	vaddr_t text_start = -1, text_end = 0;
 
@@ -427,6 +427,7 @@ elf_load_file(struct proc *p, char *path, struct exec_package *epp)
 	pos = ELF_ROUND(pos, file_align);
 
 	loop = 0;
+	retry = 0;
 	for (i = 0; i < nload;/**/) {
 		vaddr_t	addr;
 		struct	uvm_object *uobj;
@@ -467,8 +468,12 @@ elf_load_file(struct proc *p, char *path, struct exec_package *epp)
 		}
 		if (addr != pos + loadmap[i].vaddr) {
 			/* base changed. */
+			if (++retry > ELF_MAX_VALID_PHDR) {
+				error = EINVAL;
+				goto bad1;
+			}
 			pos = addr - trunc_page(loadmap[i].vaddr);
-			pos = ELF_ROUND(pos,file_align);
+			pos = ELF_ROUND(pos, file_align);
 			i = 0;
 			continue;
 		}
