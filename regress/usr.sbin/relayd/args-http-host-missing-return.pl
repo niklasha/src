@@ -1,4 +1,4 @@
-# test that a request without Host header is rejected with
+# test that an HTTP/1.0 request without Host header is rejected with
 # 400 Bad Request when a url rule needs it and "return error" is set
 
 use strict;
@@ -9,7 +9,7 @@ our %args = (
 	func => sub {
 	    my $self = shift;
 	    my @request = (
-		"GET /1 HTTP/1.1",
+		"GET /1 HTTP/1.0",
 		"",
 	    );
 	    print STDERR map { ">>> $_\n" } @request;
@@ -17,7 +17,7 @@ our %args = (
 	    IO::Handle::flush(\*STDOUT);
 	    http_response($self, 1);
 	},
-	http_vers => ["1.1"],
+	http_vers => ["1.0"],
 	httpnok => 1,
 	nocheck => 1,
 	loggrep => {
