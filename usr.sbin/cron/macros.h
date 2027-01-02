@@ -26,6 +26,7 @@
 #define WRITE_PIPE	1	/*   or write to? */
 #define	MAX_COMMAND	1000	/* max length of internally generated cmd */
 #define	MAX_ENVSTR	1000	/* max length of envvar=value\0 strings */
+#define	MAX_USER_RECORDS 256	/* max entries and env vars in user crontabs */
 #define	MAX_TEMPSTR	100	/* obvious */
 #define	MAX_UNAME	(_PW_NAME_LEN+1)	/* max length of username, should be overkill */
 
