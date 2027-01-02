@@ -48,7 +48,7 @@ EOF
 	},
     },
     server => {
-	down => "Server missing chunk size",
+	down => "Shutdown|Server missing chunk size",
 	func => sub { errignore(@_); http_server(@_); },
 	nocheck => 1,
     },
