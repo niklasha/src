@@ -147,8 +147,9 @@ dispatch_record(struct asr_result *ar, void *arg)
 		goto end;
 
 	unpack_init(&pack, ar->ar_data, ar->ar_datalen);
-	unpack_header(&pack, &h);
-	unpack_query(&pack, &q);
+	if (unpack_header(&pack, &h) == -1 ||
+	    unpack_query(&pack, &q) == -1)
+		goto end;
 
 	for (; h.ancount; h.ancount--) {
 		if (unpack_rr(&pack, &rr) == -1)
@@ -164,7 +165,7 @@ dispatch_txt(struct dns_rr *rr, struct target *tgt)
 {
 	char buf[4096];
 	char *argv[512];
-	char buf2[512];
+	char buf2[MAXDNAME];
 	size_t len;
 	struct target ltgt;
 	struct in6_addr ina;
@@ -274,7 +275,7 @@ dispatch_txt(struct dns_rr *rr, struct target *tgt)
 void
 dispatch_mx(struct dns_rr *rr, struct target *tgt)
 {
-	char buf[512];
+	char buf[MAXDNAME];
 	size_t len;
 	struct target ltgt;
 
