@@ -234,6 +234,14 @@ static struct vm_page *ttm_pool_alloc_page(struct ttm_pool *pool,
 	int dmaflags = BUS_DMA_64BIT;
 	int nsegs;
 
+	/*
+	 * Contiguous chunks are only an optimization: the caller retries with
+	 * a lower order.  Only sleep for single pages, a larger chunk may never
+	 * turn up.  Like __GFP_NORETRY on Linux.
+	 */
+	if (order)
+		flags = BUS_DMA_NOWAIT;
+
 	if (pool->use_dma32) {
 		constraint = &dma_constraint;
 		dmaflags &= ~BUS_DMA_64BIT;
