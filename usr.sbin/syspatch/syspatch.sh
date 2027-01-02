@@ -51,6 +51,7 @@ report_bootloader()
 apply_patch()
 {
 	local _edir _file _files _kernel _patch=$1 _rc=0 _s _upself=false
+	local _rfiles _rf _ef
 	[[ -n ${_patch} ]]
 
 	_edir=${_TMP}/${_patch}
@@ -81,8 +82,26 @@ ${_KERNEL} (supported: ${_KERNELS})"
 	_files="$(tar -xvzphf ${_TMP}/syspatch${_patch}.tgz -C ${_edir} \
 		${_s})" || { rm -r ${_PDIR}/${_patch}; return 1; }
 
+	_rf=${_edir}/var/syspatch/${_patch}/${_patch##${_PFX}-}.rm
+	if [ -f ${_rf}.sig ]; then
+		unpriv -f "${_rf}" signify -Veq -x ${_rf}.sig -m ${_rf} -p \
+			${_ACTKEY} >/dev/null
+		_rfiles=$(cat ${_rf})
+
+	fi
+	_ef=${_edir}/var/syspatch/${_patch}/${_patch##${_PFX}-}.exec
+	if [ -f ${_ef}.sig ]; then
+		unpriv -f "${_ef}" signify -Veq -x ${_ef}.sig -m ${_ef} -p \
+			${_ACTKEY} >/dev/null
+	fi
 	checkfs ${_files}
-	create_rollback ${_patch} "${_files}"
+	create_rollback ${_patch} "${_files} ${_rfiles}"
+
+	# remove first in case we want to replace them with something else
+	for _file in ${_rfiles}; do
+		((_rc == 0)) || break
+		rm -f /${_file} || _rc=$?
+	done
 
 	for _file in ${_files}; do
 		((_rc == 0)) || break
@@ -93,6 +112,12 @@ ${_KERNEL} (supported: ${_KERNELS})"
 	if ((_rc != 0)); then
 		err "Failed to apply patch ${_patch##${_PFX}-}" 0
 		rollback_patch; return ${_rc}
+	fi
+	if [ -f ${_ef}.sig ]; then
+		# allow failure here in case an action fails, but tell
+		# restarted daemons must not inherit the ignored SIGINT
+		(trap - INT; SP_ACTION=apply exec /bin/sh ${_ef}) ||
+		    err "Failed to run action of patch ${_patch##${_PFX}-}" 0
 	fi
 	# don't fill up /tmp when installing multiple patches at once; non-fatal
 	rm -rf ${_edir} ${_TMP}/syspatch${_patch}.tgz
@@ -185,16 +210,22 @@ install_file()
 		ln -sf $(readlink ${_src}) ${_dst}
 	else
 		eval $(stat -f "_fmode=%OMp%OLp _fown=%Su _fgrp=%Sg" ${_src})
-		install -DFp -m ${_fmode} -o ${_fown} -g ${_fgrp} ${_src} \
+		_RUN_MTREE=true
+		# do not use install -D, it changes existing directories
+		[[ -d ${_dst%/*}/ ]] || install -d ${_dst%/*}
+		install -Fp -m ${_fmode} -o ${_fown} -g ${_fgrp} ${_src} \
 			${_dst}
 	fi
 }
 
 ls_installed()
 {
-	local _p
+	local _p _sn
 	for _p in ${_PDIR}/${_PFX}-+([[:digit:]])_+([[:alnum:]_-]); do
-		[[ -f ${_p}/rollback.tgz ]] && echo ${_p##*/${_PFX}-}
+		_sn=${_p##*/${_PFX}-}
+		[[ -f ${_p}/rollback.tgz || -f ${_p}/${_sn}.exec.sig ||
+		    -f ${_p}/${_sn}.rm.sig ]] && \
+			echo ${_sn}
 	done
 }
 
@@ -223,7 +254,8 @@ ls_missing()
 			${_MIRROR}/syspatch${_PFX}-${_p}.tgz" |
 			(cd ${TMPDIR:-/tmp} && unpriv "tar tzf -") |
 			while read _f; do
-			[[ -f /${_f} ]] || continue && echo ${_p} && pkill -u \
+			[[ -f /${_f} || ${_f} == *@(exec|rm).sig ]] || \
+				continue && echo ${_p} && pkill -u \
 				_syspatch -f "${_p}.tgz" || true && exit 125
 		done; } 2>/dev/null || (($? == 125))
 	done | sort -V # only used as a buffer to display all patches at once
@@ -232,25 +264,42 @@ ls_missing()
 
 rollback_patch()
 {
-	local _edir _file _files _patch _rc=0
+	local _edir _file _files _patch _rc=0 _ef
 
 	_patch="$(ls_installed | tail -1)"
 	[[ -n ${_patch} ]] || return 0 # nothing to rollback
 
 	_edir=${_TMP}/${_patch}-rollback
 	_patch=${_PFX}-${_patch}
+	_ef=${_PDIR}/${_patch}/${_patch##${_PFX}-}.exec
 
 	trap '' INT
 	echo "Reverting patch ${_patch##${_PFX}-}"
+
+	if [ -f ${_ef}.sig ]; then
+		unpriv -f "${_ef}" signify -Veq -x ${_ef}.sig -m ${_ef} -p \
+			${_ACTKEY} >/dev/null
+	fi
+
 	install -d ${_edir}
 
-	_files="$(tar xvzphf ${_PDIR}/${_patch}/rollback.tgz -C ${_edir})"
-	checkfs ${_files} ${_PDIR} # check for read-only /var/syspatch
+	if [ -f ${_PDIR}/${_patch}/rollback.tgz ]; then
+		_files="$(tar xvzphf ${_PDIR}/${_patch}/rollback.tgz \
+			-C ${_edir})"
+		checkfs ${_files} ${_PDIR} # check for read-only /var/syspatch
+	fi
 
 	for _file in ${_files}; do
 		((_rc == 0)) || break
 		install_file ${_edir}/${_file} /${_file} || _rc=$?
 	done
+
+	if ((_rc == 0)) && [ -f ${_ef}.sig ]; then
+		# allow failure here in case an action fails, but tell
+		# restarted daemons must not inherit the ignored SIGINT
+		(trap - INT; SP_ACTION=rollback exec /bin/sh ${_ef}) ||
+		    err "Failed to run action of patch ${_patch##${_PFX}-}" 0
+	fi
 
 	((_rc != 0)) || rm -r ${_PDIR}/${_patch} || _rc=$?
 	((_rc == 0)) ||
@@ -269,8 +318,8 @@ trap_handler()
 	set +e # we're trapped
 	rm -rf "${_TMP}"
 
-	# in case a patch added a new directory (install -D)
-	if [[ -n ${_PATCHES} ]]; then
+	# in case a patch added a new directory (install -d)
+	if ${_RUN_MTREE}; then
 		mtree -qdef /etc/mtree/4.4BSD.dist -p / -U >/dev/null
 		[[ -f /var/sysmerge/xetc.tgz ]] &&
 			mtree -qdef /etc/mtree/BSD.x11.dist -p / -U >/dev/null
@@ -342,6 +391,7 @@ if ${_OFFICIAL}; then
 	# bypass the installurl mirror, which blocks upstream syspatches
 	_MIRROR="https://cdn.openbsd.org/pub/OpenBSD/syspatch/${_KERNV[0]}/$(machine)"
 	_SIGKEY=/etc/signify/openbsd-${_OSrev}-syspatch.pub
+	_ACTKEY=/etc/signify/openbsd-${_OSrev}-base.pub
 	_PFX=${_OSrev}		# syspatch80-NNN_name.tgz, /var/syspatch/80-NNN_name
 else
 	_MIRROR=$(while read _line; do _line=${_line%%#*}; [[ -n ${_line} ]] &&
@@ -351,16 +401,19 @@ else
 		err "no usable mirror in /etc/installurl"
 	_MIRROR="${_MIRROR}/bl${_BL}/syspatch/$(machine)"
 	_SIGKEY=/etc/signify/baseline-${_BL}-syspatch.pub
+	# the actions of a patch are signed like the list of the patches
+	_ACTKEY=${_SIGKEY}
 	_PFX=bl${_BL}		# syspatchbl43-NNN_name.tgz, /var/syspatch/bl43-NNN_name
 fi
 
 _PATCH_APPLIED=false
+_RUN_MTREE=false
 _PDIR="/var/syspatch"
 _TMP=$(mktemp -d -p ${TMPDIR:-/tmp} syspatch.XXXXXXXXXX)
 _KARL=false
 
-readonly _BL _KERNEL _KERNELS _KERNV _MIRROR _OFFICIAL _OSrev _PDIR _PFX \
-	_SIGKEY _TMP
+readonly _ACTKEY _BL _KERNEL _KERNELS _KERNV _MIRROR _OFFICIAL _OSrev \
+	_PDIR _PFX _SIGKEY _TMP
 
 trap 'trap_handler' EXIT
 trap exit HUP INT TERM
@@ -383,8 +436,12 @@ if ((OPTIND == 1)); then
 	# Appli (blNN-) and the official (OSrev-) patches of this release
 	for _D in ${_PDIR}/{.[!.],}*; do
 		[[ -e ${_D} ]] || continue
+		_sn=${_D##*/}
+		_sn=${_sn#*-}
 		[[ ${_D##*/} == @(bl${_BL}|${_OSrev})-+([[:digit:]])_+([[:alnum:]_-]) ]] &&
-			[[ -f ${_D}/rollback.tgz ]] || rm -r ${_D}
+			[[ -f ${_D}/rollback.tgz ||
+			    -f ${_D}/${_sn}.exec.sig ||
+			    -f ${_D}/${_sn}.rm.sig ]] || rm -r ${_D}
 	done
 	_PATCHES=$(ls_missing) # can't use errexit in a for loop
 	[[ -n ${_PATCHES} ]] || exit 2
